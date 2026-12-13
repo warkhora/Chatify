@@ -1,0 +1,66 @@
+rules_version = '2';
+
+// =====================================================================
+//  Chatify — Firestore Security Rules (project: webify-studio)
+// ---------------------------------------------------------------------
+//  Source of truth for the rules on webify-studio. Update this file in
+//  the same change as any feature that adds or changes a collection,
+//  then deploy with:  firebase deploy --only firestore:rules
+//
+//  Policy: DENY BY DEFAULT. A collection is reachable from clients only
+//  if it has an explicit match block below.
+//
+//  Data model
+//    users/{uid}    public profile of a signed-in user
+//                   { displayName: string, photoURL?: string|null,
+//                     createdAt: timestamp, updatedAt: timestamp }
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helpers ─────────────────────────────────────────────────────
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isNonEmptyString(value, maxLen) {
+      return value is string && value.size() > 0 && value.size() <= maxLen;
+    }
+
+    // ── users/{uid} ─────────────────────────────────────────────────
+    function validUserProfile(data) {
+      return data.keys().hasOnly(['displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['displayName', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.displayName, 40)
+        && (!('photoURL' in data) || data.photoURL == null
+            || (data.photoURL is string && data.photoURL.size() <= 2048))
+        && data.updatedAt == request.time;
+    }
+
+    match /users/{uid} {
+      // Any signed-in user can look up profiles (needed to start chats).
+      allow read: if signedIn();
+
+      // A user can only create and edit their own profile.
+      allow create: if isSelf(uid)
+        && validUserProfile(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if isSelf(uid)
+        && validUserProfile(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if false;
+    }
+
+    // ── Everything else: denied ─────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
