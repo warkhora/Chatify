@@ -7,13 +7,30 @@ rules_version = '2';
 //  the same change as any feature that adds or changes a collection,
 //  then deploy with:  firebase deploy --only firestore:rules
 //
-//  Policy: DENY BY DEFAULT. A collection is reachable from clients only
-//  if it has an explicit match block below.
+//  Policy: DENY BY DEFAULT. A path is reachable from clients only if it
+//  has an explicit match block below. Every write is shape-checked.
 //
 //  Data model
-//    users/{uid}    public profile of a signed-in user
-//                   { displayName: string, photoURL?: string|null,
-//                     createdAt: timestamp, updatedAt: timestamp }
+//    users/{uid}                         public profile
+//        { displayName, photoURL|null, createdAt, updatedAt }
+//    users/{uid}/reads/{convKey}         my read position per conversation
+//        { at }                          convKey = "c_<channelId>" | "d_<dmId>"
+//    presence/{uid}                      heartbeat presence
+//        { state: online|away|offline, lastActive }
+//    channels/{channelId}                public channel, id == name
+//        { name, description, createdBy, createdAt, lastMessageAt }
+//    dms/{uidA_uidB}                     1-on-1 conversation (uids sorted)
+//        { members: [uidA, uidB], createdAt, lastMessageAt }
+//    {channels|dms}/{convId}/messages/{messageId}
+//        { authorId, text, createdAt, editedAt|null, replyTo|null,
+//          reactions: { <uid>: [emoji, …] }, attachments: [ … ] }
+//    {channels|dms}/{convId}/messages/{messageId}/files/{fileId}
+//        { authorId, name, type, size, data }   inline file (Storage fallback)
+//    {channels|dms}/{convId}/typing/{uid}
+//        { name, at }                    live typing indicator
+//
+//  PRIVACY: a DM and everything under it is readable only by the two
+//  members encoded in its id. There are no exceptions.
 // =====================================================================
 
 service cloud.firestore {
@@ -28,34 +45,177 @@ service cloud.firestore {
       return signedIn() && request.auth.uid == uid;
     }
 
-    function isNonEmptyString(value, maxLen) {
-      return value is string && value.size() > 0 && value.size() <= maxLen;
+    function isString(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // DM ids are "<uidA>_<uidB>"; membership is checked from the id itself.
+    function isDmMember(dmId) {
+      return signedIn() && request.auth.uid in dmId.split('_');
+    }
+
+    function canAccessConv(coll, convId) {
+      return (coll == 'channels' && signedIn())
+        || (coll == 'dms' && isDmMember(convId));
     }
 
     // ── users/{uid} ─────────────────────────────────────────────────
     function validUserProfile(data) {
       return data.keys().hasOnly(['displayName', 'photoURL', 'createdAt', 'updatedAt'])
-        && data.keys().hasAll(['displayName', 'createdAt', 'updatedAt'])
-        && isNonEmptyString(data.displayName, 40)
-        && (!('photoURL' in data) || data.photoURL == null
-            || (data.photoURL is string && data.photoURL.size() <= 2048))
+        && data.keys().hasAll(['displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isString(data.displayName, 1, 40)
+        && (data.photoURL == null || isString(data.photoURL, 1, 2048))
         && data.updatedAt == request.time;
     }
 
     match /users/{uid} {
       // Any signed-in user can look up profiles (needed to start chats).
       allow read: if signedIn();
-
-      // A user can only create and edit their own profile.
       allow create: if isSelf(uid)
         && validUserProfile(request.resource.data)
         && request.resource.data.createdAt == request.time;
-
       allow update: if isSelf(uid)
         && validUserProfile(request.resource.data)
         && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isSelf(uid);
+
+      // Private read positions, used for unread badges.
+      match /reads/{convKey} {
+        allow read, delete: if isSelf(uid);
+        allow create, update: if isSelf(uid)
+          && convKey.matches('^(c|d)_[A-Za-z0-9_-]{1,140}$')
+          && request.resource.data.keys().hasOnly(['at'])
+          && request.resource.data.at == request.time;
+      }
+    }
+
+    // ── presence/{uid} ──────────────────────────────────────────────
+    match /presence/{uid} {
+      allow read: if signedIn();
+      allow create, update: if isSelf(uid)
+        && request.resource.data.keys().hasOnly(['state', 'lastActive'])
+        && request.resource.data.state in ['online', 'away', 'offline']
+        && request.resource.data.lastActive == request.time;
+      allow delete: if isSelf(uid);
+    }
+
+    // ── channels/{channelId} ────────────────────────────────────────
+    match /channels/{channelId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && channelId.matches('^[a-z0-9][a-z0-9-]{0,31}$')
+        && request.resource.data.keys().hasOnly(['name', 'description', 'createdBy', 'createdAt', 'lastMessageAt'])
+        && request.resource.data.name == channelId
+        && isString(request.resource.data.description, 0, 200)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastMessageAt == request.time;
+
+      // Anyone may bump lastMessageAt when posting; the creator may edit the description.
+      allow update: if signedIn() && (
+        (changedOnly(['lastMessageAt']) && request.resource.data.lastMessageAt == request.time)
+        || (resource.data.createdBy == request.auth.uid
+            && changedOnly(['description'])
+            && isString(request.resource.data.description, 0, 200))
+      );
 
       allow delete: if false;
+    }
+
+    // ── dms/{dmId} ──────────────────────────────────────────────────
+    match /dms/{dmId} {
+      allow get: if isDmMember(dmId);
+      // Listing is only possible with an array-contains query on my uid.
+      allow list: if signedIn() && request.auth.uid in resource.data.members;
+
+      allow create: if isDmMember(dmId)
+        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'lastMessageAt'])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && request.resource.data.members[0] + '_' + request.resource.data.members[1] == dmId
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastMessageAt == request.time;
+
+      allow update: if isDmMember(dmId)
+        && changedOnly(['lastMessageAt'])
+        && request.resource.data.lastMessageAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // ── Messages (shared by channels and DMs) ───────────────────────
+    function validNewMessage(d) {
+      return d.keys().hasOnly(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments'])
+        && d.keys().hasAll(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments'])
+        && d.authorId == request.auth.uid
+        && isString(d.text, 0, 4000)
+        && d.createdAt == request.time
+        && d.editedAt == null
+        && (d.replyTo == null || (
+              d.replyTo is map
+              && d.replyTo.keys().hasOnly(['id', 'authorId', 'text'])
+              && isString(d.replyTo.id, 1, 64)
+              && isString(d.replyTo.authorId, 1, 128)
+              && isString(d.replyTo.text, 0, 200)))
+        && d.reactions is map && d.reactions.size() == 0
+        && d.attachments is list && d.attachments.size() <= 10
+        && (d.text.size() > 0 || d.attachments.size() > 0);
+    }
+
+    // Reactions are stored per user: reactions.<uid> = [emoji, …].
+    // Anyone in the conversation may change only their own entry.
+    function onlyOwnReactionChanged() {
+      let uid = request.auth.uid;
+      let after = request.resource.data.reactions;
+      return changedOnly(['reactions'])
+        && after is map
+        && after.diff(resource.data.reactions).affectedKeys().hasOnly([uid])
+        && (!(uid in after) || (after[uid] is list && after[uid].size() > 0 && after[uid].size() <= 20));
+    }
+
+    function validAuthorEdit() {
+      return resource.data.authorId == request.auth.uid
+        && changedOnly(['text', 'editedAt'])
+        && isString(request.resource.data.text, 0, 4000)
+        && request.resource.data.editedAt == request.time;
+    }
+
+    match /{coll}/{convId}/messages/{messageId} {
+      allow read: if canAccessConv(coll, convId);
+      allow create: if canAccessConv(coll, convId) && validNewMessage(request.resource.data);
+      allow update: if canAccessConv(coll, convId) && (onlyOwnReactionChanged() || validAuthorEdit());
+      allow delete: if canAccessConv(coll, convId) && resource.data.authorId == request.auth.uid;
+
+      // Inline file bytes (used when Firebase Storage isn't enabled).
+      match /files/{fileId} {
+        allow read: if canAccessConv(coll, convId);
+        allow create: if canAccessConv(coll, convId)
+          && request.resource.data.keys().hasOnly(['authorId', 'name', 'type', 'size', 'data'])
+          && request.resource.data.authorId == request.auth.uid
+          && isString(request.resource.data.name, 1, 120)
+          && isString(request.resource.data.type, 1, 100)
+          && request.resource.data.size is int
+          && request.resource.data.size <= 716800
+          && isString(request.resource.data.data, 1, 960000);
+        allow delete: if canAccessConv(coll, convId) && resource.data.authorId == request.auth.uid;
+      }
+    }
+
+    // ── Typing indicators ───────────────────────────────────────────
+    match /{coll}/{convId}/typing/{uid} {
+      allow read: if canAccessConv(coll, convId);
+      allow create, update: if canAccessConv(coll, convId)
+        && isSelf(uid)
+        && request.resource.data.keys().hasOnly(['name', 'at'])
+        && isString(request.resource.data.name, 0, 40)
+        && request.resource.data.at == request.time;
+      allow delete: if canAccessConv(coll, convId) && isSelf(uid);
     }
 
     // ── Everything else: denied ─────────────────────────────────────

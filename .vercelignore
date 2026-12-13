@@ -1,0 +1,8 @@
+# Only /web is deployed to Vercel.
+/app
+/.backup
+/.claude
+**/node_modules
+**/dist
+**/dist-electron
+**/release

@@ -1,7 +1,14 @@
-# Chatify — download website (`/web`)
+# Chatify — website (`/web`)
 
-Public download page, deployed to Vercel with `web/` as the project root. Not scaffolded yet: this is set up in Phase 2.
+Product and download site, live at https://chatify-desktop.vercel.app.
 
-- Points visitors to the latest installer on GitHub Releases (`warkhora/Chatify`).
-- Deploy: run `vercel` (preview) or `vercel --prod` from inside this folder.
-- Fallback: zip this folder's contents and upload them to Vercel manually.
+- `index.html` / `src/App.tsx`: the landing page, with the interactive mini-chat, theme playground, and Windows download (resolved from the latest GitHub Release, with a direct fallback URL).
+- `auth.html` / `src/auth.tsx`: the Google sign-in bridge (`/auth`) used by the desktop app.
+
+```sh
+npm install
+npm run dev
+npm run build
+```
+
+Deployed by the Vercel project `chatify` (root directory `web/`). If the CLI isn't available, run `npm run build` and upload the contents of `dist/`.
