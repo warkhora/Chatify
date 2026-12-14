@@ -80,7 +80,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           shopt -s nullglob
-          files=(release/Chatify-Setup.exe release/Chatify-mac-*.dmg release/Chatify-mac-*.zip release/Chatify-linux-*.AppImage release/Chatify-linux-*.deb)
+          files=(release/Chatify-Setup.ex[e] release/Chatify-mac-*.dmg release/Chatify-mac-*.zip release/Chatify-linux-*.AppImage release/Chatify-linux-*.deb)
           if [ ${#files[@]} -eq 0 ]; then
             echo "::error::No installers found in app/release"; ls -la release || true; exit 1
           fi
