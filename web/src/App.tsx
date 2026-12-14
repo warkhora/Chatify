@@ -1,10 +1,9 @@
 import { AnimatePresence, LayoutGroup, motion, useInView, useScroll, useSpring, useTransform } from "motion/react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { DownloadButton, InstallNotes, InstallerList, PlatformMenu, REPO, RELEASES_URL, useDetectedPlatform, useLatestRelease, type PlatformId, type Release } from "./downloads";
+import { FeatureTabs } from "./showcase";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
-const REPO = "warkhora/Chatify";
-const FALLBACK_URL = `https://github.com/${REPO}/releases/latest/download/Chatify-Setup.exe`;
-const RELEASES_URL = `https://github.com/${REPO}/releases`;
 
 /* ------------------------------------------------------------------ */
 /* Themes                                                              */
@@ -28,41 +27,8 @@ function applyStops(stops: string[]) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Latest release                                                      */
-/* ------------------------------------------------------------------ */
-function useLatestRelease() {
-  const [rel, setRel] = useState<{ url: string; version: string | null; size: number | null }>({ url: FALLBACK_URL, version: null, size: null });
-  useEffect(() => {
-    const ctrl = new AbortController();
-    fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { signal: ctrl.signal, headers: { Accept: "application/vnd.github+json" } })
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((data: { tag_name?: string; assets?: Array<{ name: string; browser_download_url: string; size: number }> }) => {
-        const exe = data.assets?.find((a) => /\.exe$/i.test(a.name) && !/blockmap/i.test(a.name));
-        setRel({ url: exe?.browser_download_url ?? FALLBACK_URL, version: data.tag_name ?? null, size: exe?.size ?? null });
-      })
-      .catch(() => {});
-    return () => ctrl.abort();
-  }, []);
-  return rel;
-}
-
-/* ------------------------------------------------------------------ */
 /* Small pieces                                                        */
 /* ------------------------------------------------------------------ */
-const WindowsIcon = () => (
-  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-    <path d="M3 5.1 10.4 4v7.2H3V5.1Zm0 13.8 7.4 1.1v-7.1H3v6Zm8.3 1.2L21 21.5v-8.6h-9.7v7.2Zm0-16.2v7.3H21V2.5L11.3 3.9Z" />
-  </svg>
-);
-
-function DownloadButton({ size = "lg", url }: { size?: "sm" | "lg"; url: string }) {
-  return (
-    <motion.a href={url} className={`btn primary ${size}`} whileHover={{ y: -2 }} whileTap={{ scale: 0.97 }} transition={{ type: "spring", stiffness: 500, damping: 30 }}>
-      <WindowsIcon /> Download for Windows
-    </motion.a>
-  );
-}
-
 function Reveal({ children, delay = 0, y = 30 }: { children: ReactNode; delay?: number; y?: number }) {
   return (
     <motion.div initial={{ opacity: 0, y }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ duration: 0.9, delay, ease: EASE }}>
@@ -291,7 +257,7 @@ function DesktopWindow({ children, active = "general" }: { children: ReactNode; 
 /* ------------------------------------------------------------------ */
 /* Sections                                                            */
 /* ------------------------------------------------------------------ */
-function Hero({ url, version }: { url: string; version: string | null }) {
+function Hero({ release, platform }: { release: Release; platform: PlatformId | null }) {
   const ref = useRef<HTMLDivElement>(null);
   const { scrollYProgress } = useScroll({ target: ref, offset: ["start start", "end start"] });
   const smooth = useSpring(scrollYProgress, { stiffness: 120, damping: 30, mass: 0.4 });
@@ -304,9 +270,9 @@ function Hero({ url, version }: { url: string; version: string | null }) {
   return (
     <header className="hero" ref={ref}>
       <div className="wrap">
-        <motion.div style={{ y: titleY, opacity: titleOpacity }}>
+        <motion.div className="hero-copy" style={{ y: titleY, opacity: titleOpacity }}>
           <motion.span className="eyebrow" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.7, ease: EASE }}>
-            <span className="pulse" /> <b>Chatify {version ?? "1.0"}</b> is here — free for Windows
+            <span className="pulse" /> <b>Chatify {release.version?.replace(/^v/, "") ?? "2.0"}</b> is here — Windows, macOS &amp; Linux
           </motion.span>
           <motion.h1 initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 1, delay: 0.08, ease: EASE }}>
             Conversations,
@@ -314,17 +280,15 @@ function Hero({ url, version }: { url: string; version: string | null }) {
             <span className="grad-text">beautifully fast.</span>
           </motion.h1>
           <motion.p className="lede" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 1, delay: 0.18, ease: EASE }}>
-            A content-first desktop chat that gets out of your way. Instant messages, Liquid Glass design, and gradient themes that make it unmistakably yours.
+            A content-first desktop chat for friends, groups and communities. Servers, Name Tags, custom emoji and a 360° theme creator that makes it unmistakably yours.
           </motion.p>
           <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 1, delay: 0.28, ease: EASE }}>
             <div className="cta-row">
-              <DownloadButton url={url} />
-              <a className="btn secondary lg" href="#try">
-                Try it live
-              </a>
+              <DownloadButton release={release} platform={platform} />
+              <PlatformMenu release={release} platform={platform} />
             </div>
             <div className="cta-note">
-              Windows 10 &amp; 11 · 64-bit · <b>macOS &amp; Linux coming soon</b>
+              Free · Windows 10 &amp; 11 · macOS 11+ (Apple Silicon &amp; Intel) · Linux AppImage &amp; .deb · <a href="#try">Try it live ↓</a>
             </div>
           </motion.div>
         </motion.div>
@@ -363,7 +327,7 @@ const FEATURES = [
     key: "themes",
     kicker: "Gradient themes",
     title: "Your colors. Everywhere.",
-    text: "Switch between six curated multi-color themes, or build your own gradient from up to four stops. The whole app re-tints itself with a smooth, fluid transition.",
+    text: "Switch between six curated themes or build your own gradient: up to four colors, any angle from 0 to 360°, and Light Tint, Dark Tint or Pure Color modes. The whole app re-tints itself smoothly.",
   },
   {
     key: "keys",
@@ -462,7 +426,7 @@ function Showcase() {
           <div className="center">
             <div className="kicker grad-text">Why Chatify</div>
             <h2 className="h2">Built for the way you actually talk.</h2>
-            <p className="sub">No server labyrinths. No paywalled perks. Just the fastest, most delightful way to keep a conversation going.</p>
+            <p className="sub">No clutter. No paywalled perks. Just the fastest, most delightful way to keep a conversation going.</p>
           </div>
         </Reveal>
         <div className="showcase">
@@ -491,8 +455,88 @@ function Showcase() {
   );
 }
 
-function ThemePlayground({ themeId, stops, onTheme, onStops }: { themeId: string; stops: string[]; onTheme: (id: string) => void; onStops: (s: string[]) => void }) {
+type ThemeMode = "light" | "dark" | "pure";
+const MODES: { id: ThemeMode; name: string; desc: string }[] = [
+  { id: "light", name: "Light Tint", desc: "White base, theme at 50%" },
+  { id: "dark", name: "Dark Tint", desc: "Black base, theme at 50%" },
+  { id: "pure", name: "Pure Color", desc: "Theme at 100%" },
+];
+const lum = (hex: string) => {
+  const n = parseInt(hex.replace("#", "").padEnd(6, "0").slice(0, 6), 16);
+  const ch = (v: number) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255);
+};
+/** Same rule as the app: the ink with the better worst-case contrast over every stop wins. */
+function darkInk(stops: string[], mode: ThemeMode) {
+  if (mode !== "pure") return mode === "light";
+  const ls = stops.map(lum);
+  const worstWhite = Math.min(...ls.map((l) => 1.05 / (l + 0.05)));
+  const worstBlack = Math.min(...ls.map((l) => (l + 0.05) / 0.05));
+  return worstBlack > worstWhite;
+}
+
+function AngleDial({ angle, onAngle }: { angle: number; onAngle: (a: number) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const from = (e: ReactPointerEvent) => {
+    const r = ref.current!.getBoundingClientRect();
+    const a = (Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2)) * 180) / Math.PI + 90;
+    onAngle(Math.round((a + 360) % 360));
+  };
+  return (
+    <div
+      ref={ref}
+      className="dial"
+      role="slider"
+      aria-label="Gradient angle"
+      aria-valuemin={0}
+      aria-valuemax={360}
+      aria-valuenow={angle}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        from(e);
+      }}
+      onPointerMove={(e) => {
+        if (e.buttons) from(e);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowUp") onAngle((angle + 5) % 360);
+        if (e.key === "ArrowLeft" || e.key === "ArrowDown") onAngle((angle + 355) % 360);
+      }}
+    >
+      <span className="needle" style={{ transform: `rotate(${angle}deg)` }}>
+        <i />
+      </span>
+      <b>{angle}°</b>
+    </div>
+  );
+}
+
+function ThemePlayground({
+  themeId,
+  stops,
+  angle,
+  mode,
+  onAngle,
+  onMode,
+  onTheme,
+  onStops,
+}: {
+  themeId: string;
+  stops: string[];
+  angle: number;
+  mode: ThemeMode;
+  onAngle: (a: number) => void;
+  onMode: (m: ThemeMode) => void;
+  onTheme: (id: string) => void;
+  onStops: (s: string[]) => void;
+}) {
   const p = pad(stops);
+  const g = grad(stops.length === 1 ? [stops[0], stops[0]] : stops, angle);
+  const ink = darkInk(stops, mode);
+  const stageBg =
+    mode === "pure" ? g : mode === "light" ? `linear-gradient(rgba(255,255,255,.5), rgba(255,255,255,.5)), ${g}` : `linear-gradient(rgba(0,0,0,.5), rgba(0,0,0,.5)), ${g}`;
+
   return (
     <section className="block" id="themes">
       <div className="wrap">
@@ -500,7 +544,7 @@ function ThemePlayground({ themeId, stops, onTheme, onStops }: { themeId: string
           <div className="center">
             <div className="kicker grad-text">Theme engine</div>
             <h2 className="h2">Paint it in your colors.</h2>
-            <p className="sub">Pick a theme or mix your own gradient. Watch the glass interface — and this entire page — morph in real time.</p>
+            <p className="sub">Mix up to four colors, spin the gradient anywhere from 0 to 360°, and pick a backdrop mode. Watch the preview — and this entire page — morph in real time.</p>
           </div>
         </Reveal>
         <div className="playground">
@@ -518,14 +562,29 @@ function ThemePlayground({ themeId, stops, onTheme, onStops }: { themeId: string
                   ))}
                 </div>
               </LayoutGroup>
+              <h4 style={{ marginTop: 22 }}>Backdrop mode</h4>
+              <div className="modes">
+                {MODES.map((m) => (
+                  <button key={m.id} className={mode === m.id ? "on" : ""} onClick={() => onMode(m.id)}>
+                    <b>{m.name}</b>
+                    <small>{m.desc}</small>
+                  </button>
+                ))}
+              </div>
               <h4 style={{ marginTop: 22 }}>Custom gradient {themeId === "custom" && <span style={{ color: "var(--text-2)", textTransform: "none", letterSpacing: 0 }}>· active</span>}</h4>
-              <div style={{ height: 40, borderRadius: 12, background: grad(stops, 90), boxShadow: "inset 0 1px 0 rgba(255,255,255,.4)" }} />
+              <div className="angle-row">
+                <AngleDial angle={angle} onAngle={onAngle} />
+                <div style={{ flex: 1 }}>
+                  <div style={{ height: 40, borderRadius: 12, background: g, boxShadow: "inset 0 1px 0 rgba(255,255,255,.4)" }} />
+                  <input className="angle-range" type="range" min={0} max={360} value={angle} onChange={(e) => onAngle(Number(e.target.value))} aria-label="Gradient angle" />
+                </div>
+              </div>
               <div className="stops">
                 {stops.map((c, i) => (
                   <label className="stop" key={i}>
                     <input type="color" value={c} onChange={(e) => onStops(stops.map((x, j) => (j === i ? e.target.value : x)))} aria-label={`Gradient color ${i + 1}`} />
                     {c.toUpperCase()}
-                    {stops.length > 2 && (
+                    {stops.length > 1 && (
                       <button type="button" onClick={() => onStops(stops.filter((_, j) => j !== i))} aria-label="Remove color">
                         ×
                       </button>
@@ -533,7 +592,7 @@ function ThemePlayground({ themeId, stops, onTheme, onStops }: { themeId: string
                   </label>
                 ))}
                 {stops.length < 4 && (
-                  <button className="add-stop" onClick={() => onStops([...stops, "#ffffff"])}>
+                  <button className="add-stop" onClick={() => onStops([...stops, ["#7c5cff", "#22d3ee", "#f472b6", "#34d399"].find((c) => !stops.includes(c)) ?? "#22d3ee"])}>
                     + Add color
                   </button>
                 )}
@@ -541,8 +600,8 @@ function ThemePlayground({ themeId, stops, onTheme, onStops }: { themeId: string
             </div>
           </Reveal>
           <Reveal delay={0.1}>
-            <div className="preview-stage glass specular">
-              <div className="local-mesh">
+            <div className={`preview-stage glass specular mode-${mode} ${ink ? "ink-dark" : "ink-light"}`} style={{ background: stageBg }}>
+              <div className="local-mesh" style={{ opacity: mode === "dark" ? 1 : 0.35 }}>
                 <i style={{ background: `radial-gradient(closest-side, ${p[0]}, transparent)`, top: "-25%", left: "-15%" }} />
                 <i style={{ background: `radial-gradient(closest-side, ${p[1]}, transparent)`, top: "-10%", right: "-25%" }} />
                 <i style={{ background: `radial-gradient(closest-side, ${p[2]}, transparent)`, bottom: "-35%", left: "15%" }} />
@@ -607,7 +666,7 @@ function Philosophy() {
         </div>
         <Reveal delay={0.2}>
           <div className="nope">
-            {["Nested server mazes", "Premium-only emoji", "Upsell banners", "Bloated sidebars", "Algorithmic feeds"].map((n) => (
+            {["Ads in your DMs", "Premium-only emoji", "Upsell banners", "Bloated sidebars", "Algorithmic feeds"].map((n) => (
               <span key={n}>{n}</span>
             ))}
           </div>
@@ -617,26 +676,23 @@ function Philosophy() {
   );
 }
 
-function FinalCta({ url, version, size }: { url: string; version: string | null; size: number | null }) {
+function FinalCta({ release, platform }: { release: Release; platform: PlatformId | null }) {
   return (
     <section className="block" id="download">
       <div className="wrap">
         <Reveal>
           <div className="final glass specular">
             <img className="icon" src="/favicon.svg" alt="" />
-            <h2 className="h2">
-              Ready when you are.
-            </h2>
+            <h2 className="h2">Ready when you are.</h2>
             <p className="sub" style={{ margin: "0 auto 30px" }}>
-              Download Chatify for Windows, create an account in seconds, and start talking.
+              Download Chatify, create an account in seconds, and start talking.
+              {release.version && <> You're getting version {release.version.replace(/^v/, "")}.</>}
             </p>
-            <DownloadButton url={url} />
-            <div className="meta-row">
-              <span>{version ? `Version ${version.replace(/^v/, "")}` : "Latest version"}</span>
-              {size && <span>{(size / 1024 / 1024).toFixed(0)} MB installer</span>}
-              <span>Windows 10 &amp; 11</span>
-              <span>macOS &amp; Linux coming soon</span>
+            <DownloadButton release={release} platform={platform} />
+            <div className="final-list">
+              <InstallerList release={release} platform={platform} />
             </div>
+            <InstallNotes />
           </div>
         </Reveal>
       </div>
@@ -645,10 +701,68 @@ function FinalCta({ url, version, size }: { url: string; version: string | null;
 }
 
 /* ------------------------------------------------------------------ */
+/* Invite links: chatify-desktop.vercel.app/invite/CODE                */
+/* ------------------------------------------------------------------ */
+const inviteCode = (() => {
+  const m = window.location.pathname.match(/^\/invite\/([A-Za-z0-9]{6,12})\/?$/);
+  return m ? m[1] : null;
+})();
+
+function InviteSheet({ code, release, platform }: { code: string; release: Release; platform: PlatformId | null }) {
+  const [open, setOpen] = useState(true);
+  const [copied, setCopied] = useState(false);
+  const deep = `chatify://invite/${code}`;
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div className="invite-veil" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setOpen(false)}>
+          <motion.div
+            className="invite-sheet glass specular"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="inv-title"
+            initial={{ y: 40, scale: 0.96 }}
+            animate={{ y: 0, scale: 1 }}
+            exit={{ y: 20, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 380, damping: 32 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img className="icon" src="/favicon.svg" alt="" />
+            <h2 id="inv-title">You've been invited to a Chatify server</h2>
+            <p>Open the invite in Chatify to see the server and join. Don't have the app yet? Install it, then paste this code under Join with an invite.</p>
+            <button
+              className="inv-code"
+              onClick={() => {
+                void navigator.clipboard?.writeText(code).then(() => setCopied(true));
+              }}
+            >
+              {code}
+              <span>{copied ? "Copied ✓" : "Copy code"}</span>
+            </button>
+            <div className="cta-row">
+              <a className="btn primary lg" href={deep}>
+                Open in Chatify
+              </a>
+              <DownloadButton release={release} platform={platform} />
+            </div>
+            <button className="inv-close" onClick={() => setOpen(false)}>
+              Continue to the website
+            </button>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 export default function App() {
-  const rel = useLatestRelease();
+  const release = useLatestRelease();
+  const platform = useDetectedPlatform();
+  const [angle, setAngle] = useState(135);
+  const [mode, setMode] = useState<ThemeMode>("dark");
   const [themeId, setThemeId] = useState("aurora-prism");
   const [custom, setCustom] = useState(["#ff6ad5", "#8c6cff", "#4fd1ff"]);
   const stops = useMemo(() => (themeId === "custom" ? custom : THEMES.find((t) => t.id === themeId)!.stops), [themeId, custom]);
@@ -676,6 +790,7 @@ export default function App() {
           <img src="/favicon.svg" alt="" /> Chatify
         </a>
         <div className="links">
+          <a href="#v2">What's new</a>
           <a href="#features">Features</a>
           <a href="#themes">Themes</a>
           <a href="#philosophy">Philosophy</a>
@@ -685,17 +800,20 @@ export default function App() {
         </div>
         <span className="spacer" />
         <motion.span style={{ opacity: navBg }}>
-          <a className="btn primary sm" href={rel.url}>
-            Download
-          </a>
+          <DownloadButton release={release} platform={platform} size="sm" />
         </motion.span>
       </motion.nav>
       <main className="page">
-        <Hero url={rel.url} version={rel.version} />
+        <Hero release={release} platform={platform} />
+        <FeatureTabs />
         <Showcase />
         <ThemePlayground
           themeId={themeId}
           stops={stops}
+          angle={angle}
+          mode={mode}
+          onAngle={setAngle}
+          onMode={setMode}
           onTheme={setThemeId}
           onStops={(s) => {
             setCustom(s);
@@ -703,8 +821,9 @@ export default function App() {
           }}
         />
         <Philosophy />
-        <FinalCta url={rel.url} version={rel.version} size={rel.size} />
+        <FinalCta release={release} platform={platform} />
       </main>
+      {inviteCode && <InviteSheet code={inviteCode} release={release} platform={platform} />}
       <footer className="page">
         <div className="wrap">
           <span>© {new Date().getFullYear()} Chatify. Crafted for speed and calm.</span>

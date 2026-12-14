@@ -21,6 +21,11 @@ export interface ChatifyBridge {
   linkPreview(url: string): Promise<LinkPreviewData | null>;
   openExternal(url: string): Promise<void>;
   appVersion(): Promise<string>;
+  deepLink: {
+    /** Returns (and clears) a chatify:// link the app was launched with. */
+    takePending(): Promise<string | null>;
+    onLink(cb: (url: string) => void): () => void;
+  };
 }
 
 declare global {

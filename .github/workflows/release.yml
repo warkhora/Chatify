@@ -1,0 +1,88 @@
+name: Release installers
+
+# Builds Chatify on native runners and attaches every installer to the GitHub Release.
+#   Windows → Chatify-Setup.exe
+#   macOS   → Chatify-mac-arm64.dmg/.zip, Chatify-mac-x64.dmg/.zip
+#   Linux   → Chatify-linux-x86_64.AppImage, Chatify-linux-amd64.deb
+on:
+  release:
+    types: [published]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload to (for example v2.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  # A release that creates its tag can fire both events; build each tag once at a time.
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            script: dist:win
+          - name: macOS
+            os: macos-latest
+            script: dist:mac
+          - name: Linux
+            os: ubuntu-latest
+            script: dist:linux
+    defaults:
+      run:
+        working-directory: app
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build installers
+        run: npm run ${{ matrix.script }}
+        env:
+          # Builds are unsigned for now; don't let electron-builder look for certificates.
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Make sure the release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Chatify ${TAG#v}" --notes "Installers for Windows, macOS and Linux." --verify-tag || \
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+
+      - name: Upload installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=(release/Chatify-Setup.exe release/Chatify-mac-*.dmg release/Chatify-mac-*.zip release/Chatify-linux-*.AppImage release/Chatify-linux-*.deb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No installers found in app/release"; ls -la release || true; exit 1
+          fi
+          printf 'Uploading %s\n' "${files[@]}"
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber

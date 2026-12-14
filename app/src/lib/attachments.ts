@@ -1,5 +1,6 @@
 import { getDownloadURL, ref, uploadBytesResumable } from "firebase/storage";
 import { storage } from "./firebase";
+import { CHAT_IMAGE, compressImage } from "./images";
 import type { Attachment, ConvRef } from "./types";
 import { convKey } from "./types";
 
@@ -69,8 +70,14 @@ export async function prepareUpload(c: ConvRef, uid: string, file: File): Promis
     }
   }
 
+  // Large photos are re-encoded so they fit inside a Firestore document.
+  if (file.type.startsWith("image/") && file.type !== "image/svg+xml" && (file.size > INLINE_MAX_BYTES || /^image\/(jpeg|png|webp|heic|heif|bmp)$/.test(file.type) && file.size > 300 * 1024)) {
+    const img = await compressImage(file, CHAT_IMAGE);
+    const name = base.name.replace(/\.[a-z0-9]+$/i, "") + (img.type === "image/webp" ? ".webp" : ".jpg");
+    return { attachment: { ...base, name, type: img.type, size: img.bytes, inline: true, width: img.width, height: img.height }, inlineData: img.dataUrl };
+  }
   if (file.size > INLINE_MAX_BYTES) {
-    throw new Error(`"${base.name}" is ${formatBytes(file.size)}. Until file storage is enabled, attachments are limited to ${formatBytes(INLINE_MAX_BYTES)}.`);
+    throw new Error(`"${base.name}" is ${formatBytes(file.size)}. Until file storage is enabled, files other than images are limited to ${formatBytes(INLINE_MAX_BYTES)}.`);
   }
   const data = await readAsDataUrl(file);
   return { attachment: { ...base, inline: true }, inlineData: data };

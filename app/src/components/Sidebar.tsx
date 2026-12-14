@@ -1,37 +1,19 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
-import { effectivePresence, otherMember } from "../lib/chat";
-import type { Channel, ConvRef, DirectMessage, Presence, UserProfile } from "../lib/types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { otherMember } from "../lib/chat";
+import { canManage, loadServerBanner } from "../lib/servers";
+import { effectivePresence, usePresences, useUsers, visibleName } from "../lib/store";
+import { bannerCss } from "../lib/style";
+import type { Channel, ConvRef, DirectMessage, GroupChat, PresenceState, Server, ServerRole, UserProfile } from "../lib/types";
 import { convKey } from "../lib/types";
-import { Avatar } from "./Avatar";
-import { LogoutIcon, PaletteIcon, PlusIcon, UserIcon, BellIcon } from "./Icons";
+import { Avatar, StyledName } from "./Avatar";
+import { ChevronIcon, GearIcon, HomeIcon, LinkIcon, LogoutIcon, PlusIcon, ShieldIcon, UsersIcon } from "./Icons";
+import { ServerIcon } from "./Modals";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
+const item = { hidden: { opacity: 0, x: -10 }, show: { opacity: 1, x: 0, transition: { duration: 0.45, ease: EASE } } };
 
-interface Props {
-  me: UserProfile;
-  channels: Channel[];
-  dms: DirectMessage[];
-  users: Map<string, UserProfile>;
-  presence: Map<string, Presence>;
-  unread: Map<string, number>;
-  active: ConvRef | null;
-  myPresence: Presence["state"];
-  onSelect: (c: ConvRef) => void;
-  onNewChannel: () => void;
-  onNewDm: () => void;
-  onThemes: () => void;
-  onProfile: () => void;
-  onSignOut: () => void;
-  onEnableNotifications: (() => void) | null;
-}
-
-const item = {
-  hidden: { opacity: 0, x: -10 },
-  show: { opacity: 1, x: 0, transition: { duration: 0.45, ease: EASE } },
-};
-
-function Badge({ n }: { n: number }) {
+export function Badge({ n }: { n: number }) {
   return (
     <AnimatePresence>
       {n > 0 && (
@@ -43,124 +25,345 @@ function Badge({ n }: { n: number }) {
   );
 }
 
-export function Sidebar(p: Props) {
-  const [menu, setMenu] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+/* ---------------- Server rail ---------------- */
 
-  useEffect(() => {
-    if (!menu) return;
-    const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenu(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [menu]);
+export function ServerRail({
+  servers,
+  selected,
+  unreadByServer,
+  homeUnread,
+  isAdmin,
+  onSelect,
+  onAdd,
+  onAdmin,
+}: {
+  servers: Server[];
+  selected: string;
+  unreadByServer: Map<string, number>;
+  homeUnread: number;
+  isAdmin: boolean;
+  onSelect: (id: string) => void;
+  onAdd: () => void;
+  onAdmin: () => void;
+}) {
+  return (
+    <nav className="rail" aria-label="Servers">
+      <LayoutGroup id="rail">
+        <RailItem active={selected === "home"} label="Home" unread={homeUnread} onClick={() => onSelect("home")}>
+          <div className="rail-home">
+            <HomeIcon width={22} height={22} />
+          </div>
+        </RailItem>
+        <div className="rail-sep" />
+        <motion.div className="rail-list" initial="hidden" animate="show" variants={{ show: { transition: { staggerChildren: 0.04 } } }}>
+          {servers.map((s) => (
+            <motion.div key={s.id} variants={{ hidden: { opacity: 0, scale: 0.6 }, show: { opacity: 1, scale: 1, transition: { type: "spring", stiffness: 500, damping: 30 } } }}>
+              <RailItem active={selected === s.id} label={s.name} unread={unreadByServer.get(s.id) ?? 0} onClick={() => onSelect(s.id)}>
+                <ServerIcon server={s} size={44} />
+              </RailItem>
+            </motion.div>
+          ))}
+        </motion.div>
+        <RailItem active={false} label="Create or join a server" onClick={onAdd}>
+          <div className="rail-add">
+            <PlusIcon width={20} height={20} />
+          </div>
+        </RailItem>
+        {isAdmin && (
+          <RailItem active={selected === "admin"} label="Admin Panel" onClick={onAdmin}>
+            <div className="rail-admin">
+              <ShieldIcon width={20} height={20} />
+            </div>
+          </RailItem>
+        )}
+      </LayoutGroup>
+    </nav>
+  );
+}
 
-  const isActive = (c: ConvRef) => !!p.active && p.active.kind === c.kind && p.active.id === c.id;
+function RailItem({ active, label, unread = 0, onClick, children }: { active: boolean; label: string; unread?: number; onClick: () => void; children: ReactNode }) {
+  return (
+    <div className={`rail-item ${active ? "active" : ""}`}>
+      {active && <motion.span layoutId="rail-pill" className="rail-pill" transition={{ type: "spring", stiffness: 520, damping: 38 }} />}
+      {!active && unread > 0 && <span className="rail-dot" />}
+      <motion.button className="rail-btn" onClick={onClick} whileHover={{ scale: 1.06, borderRadius: 16 }} whileTap={{ scale: 0.94 }} aria-label={label} title={label}>
+        {children}
+      </motion.button>
+      {unread > 0 && !active && <span className="rail-count">{unread >= 50 ? "50+" : unread}</span>}
+    </div>
+  );
+}
+
+/* ---------------- Me card ---------------- */
+
+export function MeCard({ me, presence, onOpenProfile, onSettings }: { me: UserProfile; presence: PresenceState; onOpenProfile: () => void; onSettings: () => void }) {
+  return (
+    <div className="me-card">
+      <button className="me-who" onClick={onOpenProfile} title="View your profile">
+        <Avatar user={me} size={34} presence={presence} />
+        <div className="who">
+          <StyledName user={me} className="name" />
+          <div className="status">{me.statusText || `@${me.username}`}</div>
+        </div>
+      </button>
+      <button className="icon-btn" title="Settings" onClick={onSettings}>
+        <GearIcon />
+      </button>
+    </div>
+  );
+}
+
+/* ---------------- Home sidebar (DMs & groups) ---------------- */
+
+export function HomeSidebar({
+  me,
+  dms,
+  groups,
+  unread,
+  active,
+  onSelect,
+  onNew,
+  onNewGroup,
+  footer,
+}: {
+  me: UserProfile;
+  dms: DirectMessage[];
+  groups: GroupChat[];
+  unread: Map<string, number>;
+  active: ConvRef | null;
+  onSelect: (c: ConvRef) => void;
+  onNew: () => void;
+  onNewGroup: () => void;
+  footer: ReactNode;
+}) {
+  const partnerIds = dms.map((d) => otherMember(d.id, me.uid));
+  const partners = useUsers(partnerIds);
+  const presence = usePresences(partnerIds);
+  const groupMemberIds = [...new Set(groups.flatMap((g) => g.members.slice(0, 4)))];
+  const groupUsers = useUsers(groupMemberIds);
+  const isActive = (c: ConvRef) => !!active && convKey(active) === convKey(c);
 
   return (
     <aside className="sidebar glass specular">
+      <div className="sb-head home">
+        <div className="sb-title">Home</div>
+        <button className="icon-btn" title="New message or group" onClick={onNew}>
+          <PlusIcon />
+        </button>
+      </div>
       <div className="scroll">
         <LayoutGroup id="nav">
-          <div className="section-head">
-            Channels
-            <button className="icon-btn" title="Create channel" onClick={p.onNewChannel}>
-              <PlusIcon />
-            </button>
-          </div>
+          <div className="section-head">Direct messages</div>
           <motion.div initial="hidden" animate="show" variants={{ show: { transition: { staggerChildren: 0.035 } } }}>
-            {p.channels.map((c) => {
-              const ref: ConvRef = { kind: "channel", id: c.id };
-              const n = p.unread.get(convKey(ref)) ?? 0;
-              const active = isActive(ref);
-              return (
-                <motion.button key={c.id} variants={item} className={`nav-item ${active ? "active" : ""} ${n && !active ? "unread" : ""}`} onClick={() => p.onSelect(ref)} whileTap={{ scale: 0.98 }}>
-                  <span className="nav-hover" />
-                  {active && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
-                  <span className="hash">#</span>
-                  <span className="label">{c.name}</span>
-                  {!active && <Badge n={n} />}
-                </motion.button>
-              );
-            })}
-          </motion.div>
-
-          <div className="section-head">
-            Direct messages
-            <button className="icon-btn" title="New direct message" onClick={p.onNewDm}>
-              <PlusIcon />
-            </button>
-          </div>
-          <motion.div initial="hidden" animate="show" variants={{ show: { transition: { staggerChildren: 0.035, delayChildren: 0.1 } } }}>
-            {p.dms.length === 0 && (
-              <motion.button variants={item} className="nav-item" onClick={p.onNewDm}>
+            {dms.length === 0 && (
+              <motion.button variants={item} className="nav-item" onClick={onNew}>
                 <span className="nav-hover" />
                 <span className="label" style={{ color: "var(--text-3)" }}>
                   Start a conversation…
                 </span>
               </motion.button>
             )}
-            {p.dms.map((d) => {
+            {dms.map((d) => {
               const ref: ConvRef = { kind: "dm", id: d.id };
-              const otherUid = otherMember(d.id, p.me.uid);
-              const other = p.users.get(otherUid);
-              const n = p.unread.get(convKey(ref)) ?? 0;
-              const active = isActive(ref);
+              const otherUid = otherMember(d.id, me.uid);
+              const other = partners.get(otherUid);
+              const n = unread.get(convKey(ref)) ?? 0;
+              const on = isActive(ref);
               return (
-                <motion.button key={d.id} variants={item} className={`nav-item ${active ? "active" : ""} ${n && !active ? "unread" : ""}`} onClick={() => p.onSelect(ref)} whileTap={{ scale: 0.98 }}>
+                <motion.button key={d.id} variants={item} className={`nav-item tall ${on ? "active" : ""} ${n && !on ? "unread" : ""}`} onClick={() => onSelect(ref)} whileTap={{ scale: 0.98 }}>
                   <span className="nav-hover" />
-                  {active && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
-                  <Avatar uid={otherUid} name={other?.displayName ?? "?"} photoURL={other?.photoURL} size={24} presence={effectivePresence(p.presence.get(otherUid))} />
-                  <span className="label">{other?.displayName ?? "Unknown user"}</span>
-                  {!active && <Badge n={n} />}
+                  {on && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+                  <Avatar user={other} uid={otherUid} size={30} presence={effectivePresence(presence.get(otherUid))} />
+                  <span className="label">
+                    <StyledName user={other} />
+                    {other?.statusText && other.status !== "deleting" && <span className="sub-label">{other.statusText}</span>}
+                  </span>
+                  {!on && <Badge n={n} />}
+                </motion.button>
+              );
+            })}
+          </motion.div>
+
+          <div className="section-head">
+            Group chats
+            <button className="icon-btn" title="New group chat" onClick={onNewGroup}>
+              <PlusIcon />
+            </button>
+          </div>
+          <motion.div initial="hidden" animate="show" variants={{ show: { transition: { staggerChildren: 0.035, delayChildren: 0.08 } } }}>
+            {groups.length === 0 && <p className="sb-empty">Groups of 2–10 people show up here.</p>}
+            {groups.map((g) => {
+              const ref: ConvRef = { kind: "group", id: g.id };
+              const n = unread.get(convKey(ref)) ?? 0;
+              const on = isActive(ref);
+              const others = g.members.filter((m) => m !== me.uid);
+              const label = g.name || others.map((u) => visibleName(groupUsers.get(u))).slice(0, 3).join(", ") || "Group";
+              return (
+                <motion.button key={g.id} variants={item} className={`nav-item tall ${on ? "active" : ""} ${n && !on ? "unread" : ""}`} onClick={() => onSelect(ref)} whileTap={{ scale: 0.98 }}>
+                  <span className="nav-hover" />
+                  {on && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+                  <GroupAvatar group={g} me={me.uid} users={groupUsers} size={30} />
+                  <span className="label">
+                    {label}
+                    <span className="sub-label">{g.members.length} members</span>
+                  </span>
+                  {!on && <Badge n={n} />}
                 </motion.button>
               );
             })}
           </motion.div>
         </LayoutGroup>
       </div>
+      {footer}
+    </aside>
+  );
+}
 
-      <div className="me-card" ref={menuRef} style={{ position: "relative" }}>
-        <Avatar uid={p.me.uid} name={p.me.displayName} photoURL={p.me.photoURL} size={34} presence={p.myPresence} />
-        <div className="who">
-          <div className="name">{p.me.displayName}</div>
-          <div className="status">{p.myPresence === "online" ? "Online" : p.myPresence === "away" ? "Away" : "Offline"}</div>
+export function GroupAvatar({ group, me, users, size }: { group: GroupChat; me: string; users: Map<string, UserProfile>; size: number }) {
+  if (group.icon) {
+    return (
+      <div className="avatar" style={{ width: size, height: size }}>
+        <div className="face">
+          <img src={group.icon} alt="" />
         </div>
-        <button className="icon-btn" title="Themes" onClick={p.onThemes}>
-          <PaletteIcon />
-        </button>
-        <button className="icon-btn" title="Account" onClick={() => setMenu((v) => !v)}>
-          <UserIcon />
+      </div>
+    );
+  }
+  const others = group.members.filter((m) => m !== me).slice(0, 2);
+  return (
+    <div className="group-avatar" style={{ width: size, height: size }}>
+      {others.map((u, i) => (
+        <span key={u} className={`ga ga${i}`}>
+          <Avatar user={users.get(u)} uid={u} size={Math.round(size * 0.68)} />
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/* ---------------- Server sidebar ---------------- */
+
+export function ServerSidebar({
+  server,
+  role,
+  channels,
+  unread,
+  active,
+  onSelect,
+  onNewChannel,
+  onSettings,
+  onInvite,
+  onLeave,
+  footer,
+}: {
+  server: Server;
+  role: ServerRole | null;
+  channels: Channel[];
+  unread: Map<string, number>;
+  active: ConvRef | null;
+  onSelect: (c: ConvRef) => void;
+  onNewChannel: () => void;
+  onSettings: () => void;
+  onInvite: () => void;
+  onLeave: () => void;
+  footer: ReactNode;
+}) {
+  const [menu, setMenu] = useState(false);
+  const [bannerImg, setBannerImg] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const admin = canManage(role);
+
+  useEffect(() => {
+    setBannerImg(null);
+    if (server.banner.type === "image") void loadServerBanner(server.id, server.banner.version).then(setBannerImg);
+  }, [server.id, server.banner.type, server.banner.version]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: MouseEvent) => menuRef.current && !menuRef.current.contains(e.target as Node) && setMenu(false);
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [menu]);
+
+  return (
+    <aside className="sidebar glass specular">
+      <div className="sb-banner" style={bannerImg ? { backgroundImage: `url(${bannerImg})` } : bannerCss(server.banner)} ref={menuRef}>
+        <button className="sb-server-btn" onClick={() => setMenu((v) => !v)}>
+          <span className="nm">{server.name}</span>
+          <motion.span animate={{ rotate: menu ? 90 : 0 }}>
+            <ChevronIcon width={16} height={16} />
+          </motion.span>
         </button>
         <AnimatePresence>
           {menu && (
             <motion.div
               className="popover menu glass specular"
-              style={{ bottom: 58, right: 10 }}
-              initial={{ opacity: 0, y: 8, scale: 0.97 }}
+              style={{ top: 52, left: 10, right: 10 }}
+              initial={{ opacity: 0, y: -6, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 6, scale: 0.98 }}
+              exit={{ opacity: 0, y: -4, scale: 0.98 }}
               transition={{ type: "spring", stiffness: 500, damping: 36 }}
             >
-              <button onClick={() => (setMenu(false), p.onProfile())}>
-                <UserIcon /> Edit profile
+              <button onClick={() => (setMenu(false), onInvite())}>
+                <LinkIcon /> Invite people
               </button>
-              <button onClick={() => (setMenu(false), p.onThemes())}>
-                <PaletteIcon /> Themes
-              </button>
-              {p.onEnableNotifications && (
-                <button onClick={() => (setMenu(false), p.onEnableNotifications?.())}>
-                  <BellIcon /> Enable notifications
+              {admin && (
+                <button onClick={() => (setMenu(false), onSettings())}>
+                  <GearIcon /> Server settings
                 </button>
               )}
-              <div className="sep" />
-              <button className="danger" onClick={() => (setMenu(false), p.onSignOut())}>
-                <LogoutIcon /> Sign out
-              </button>
+              {admin && (
+                <button onClick={() => (setMenu(false), onNewChannel())}>
+                  <PlusIcon /> Create channel
+                </button>
+              )}
+              {!admin && role === "moderator" && (
+                <button onClick={() => (setMenu(false), onSettings())}>
+                  <UsersIcon /> Members & invites
+                </button>
+              )}
+              {role !== "owner" && (
+                <>
+                  <div className="sep" />
+                  <button className="danger" onClick={() => (setMenu(false), onLeave())}>
+                    <LogoutIcon /> Leave server
+                  </button>
+                </>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
       </div>
+      {server.suspended && <div className="sb-warning">This server is suspended by Chatify. It's read-only.</div>}
+      <div className="scroll">
+        <LayoutGroup id="nav">
+          <div className="section-head">
+            Text channels
+            {admin && (
+              <button className="icon-btn" title="Create channel" onClick={onNewChannel}>
+                <PlusIcon />
+              </button>
+            )}
+          </div>
+          <motion.div initial="hidden" animate="show" variants={{ show: { transition: { staggerChildren: 0.035 } } }} key={server.id}>
+            {channels.map((c) => {
+              const ref: ConvRef = { kind: "channel", serverId: server.id, id: c.id };
+              const n = unread.get(convKey(ref)) ?? 0;
+              const on = !!active && convKey(active) === convKey(ref);
+              return (
+                <motion.button key={c.id} variants={item} className={`nav-item ${on ? "active" : ""} ${n && !on ? "unread" : ""}`} onClick={() => onSelect(ref)} whileTap={{ scale: 0.98 }}>
+                  <span className="nav-hover" />
+                  {on && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+                  <span className="hash">#</span>
+                  <span className="label">{c.name}</span>
+                  {!on && <Badge n={n} />}
+                </motion.button>
+              );
+            })}
+          </motion.div>
+        </LayoutGroup>
+      </div>
+      {footer}
     </aside>
   );
 }

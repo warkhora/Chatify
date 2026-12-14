@@ -28,6 +28,14 @@ const api = {
   linkPreview: (url: string): Promise<LinkPreview | null> => ipcRenderer.invoke("link:preview", url),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke("shell:open-external", url),
   appVersion: (): Promise<string> => ipcRenderer.invoke("app:version"),
+  deepLink: {
+    takePending: (): Promise<string | null> => ipcRenderer.invoke("deeplink:take"),
+    onLink: (cb: (url: string) => void) => {
+      const listener = (_: unknown, url: string) => cb(url);
+      ipcRenderer.on("deeplink", listener);
+      return () => ipcRenderer.removeListener("deeplink", listener);
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld("chatify", api);

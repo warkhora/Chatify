@@ -1,99 +1,279 @@
 rules_version = '2';
 
 // =====================================================================
-//  Chatify — Firestore Security Rules (project: webify-studio)
+//  Chatify v2 — Firestore Security Rules (project: webify-studio)
 // ---------------------------------------------------------------------
 //  Source of truth for the rules on webify-studio. Update this file in
 //  the same change as any feature that adds or changes a collection,
 //  then deploy with:  firebase deploy --only firestore:rules
+//  Tests: tests/rules.test.mjs (run with `npm test` in /tests).
 //
-//  Policy: DENY BY DEFAULT. A path is reachable from clients only if it
-//  has an explicit match block below. Every write is shape-checked.
+//  Policy: DENY BY DEFAULT. Every path is opened explicitly and every
+//  write is shape-checked.
+//
+//  HARD PRIVACY BOUNDARY: /dms and /groupChats (and everything below
+//  them) are readable and writable ONLY by their members. There is no
+//  admin, owner, or support exception anywhere in this file.
+//
+//  PROTECTED OWNER: joseffretland@gmail.com (verified email) is always a
+//  Super Admin. Their /admins record is immutable and undeletable, and
+//  their profile can never be banned.
 //
 //  Data model
-//    users/{uid}                         public profile
-//        { displayName, photoURL|null, createdAt, updatedAt }
-//    users/{uid}/reads/{convKey}         my read position per conversation
-//        { at }                          convKey = "c_<channelId>" | "d_<dmId>"
-//    presence/{uid}                      heartbeat presence
-//        { state: online|away|offline, lastActive }
-//    channels/{channelId}                public channel, id == name
-//        { name, description, createdBy, createdAt, lastMessageAt }
-//    dms/{uidA_uidB}                     1-on-1 conversation (uids sorted)
-//        { members: [uidA, uidB], createdAt, lastMessageAt }
-//    {channels|dms}/{convId}/messages/{messageId}
-//        { authorId, text, createdAt, editedAt|null, replyTo|null,
-//          reactions: { <uid>: [emoji, …] }, attachments: [ … ] }
-//    {channels|dms}/{convId}/messages/{messageId}/files/{fileId}
-//        { authorId, name, type, size, data }   inline file (Storage fallback)
-//    {channels|dms}/{convId}/typing/{uid}
-//        { name, at }                    live typing indicator
-//
-//  PRIVACY: a DM and everything under it is readable only by the two
-//  members encoded in its id. There are no exceptions.
+//    usernames/{usernameLower}            { uid, createdAt }  unique claim
+//    users/{uid}                          public profile (no email!)
+//    users/{uid}/servers/{serverId}       { joinedAt }  public membership index
+//    users/{uid}/reads/{convKey}          { at }  private read positions
+//    users/{uid}/blocked/{otherUid}       { at }  private block list
+//    usersPrivate/{uid}                   { email, deletionScheduledAt, createdAt }
+//    userMedia/{uid}/items/{avatar|banner} { data, updatedAt }  compressed images
+//    presence/{uid}                       { state, lastActive }
+//    servers/{serverId}                   public server metadata
+//    servers/{sid}/members/{uid}          { role, joinedAt, inviteCode }
+//    servers/{sid}/channels/{cid}         { name, description, position, createdAt, lastMessageAt }
+//    servers/{sid}/channels/{cid}/messages/{mid}   (+ /files, and /typing on the channel)
+//    servers/{sid}/rate/{uid}             { windowStart, count, last, lastMessage }  anti-spam
+//    servers/{sid}/invites/{code}         { code, createdBy, createdAt, expiresAt }
+//    servers/{sid}/bans/{uid}             { by, at }
+//    servers/{sid}/media/{banner}         { data, updatedAt }
+//    invites/{code}                       { serverId, createdBy, createdAt, expiresAt }
+//    groupChats/{gid}                     { name, icon, members[2..10], ownerId, … }
+//    groupChats/{gid}/messages/{mid}      (+ /files, /typing)
+//    dms/{uidA_uidB}                      { members, createdAt, lastMessageAt }
+//    dms/{dmId}/messages/{mid}            (+ /files, /typing)
+//    customEmojis/{id}                    { name, ownerType, ownerId, createdBy, data, createdAt }
+//    supportTickets/{tid}                 ticket (+ /messages thread)
+//    reports/{rid}                        abuse report linked to a ticket
+//    admins/{uid}                         { role, email, protected, addedBy, addedAt }
 // =====================================================================
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ── Helpers ─────────────────────────────────────────────────────
-    function signedIn() {
-      return request.auth != null;
+    // ── Identity helpers ────────────────────────────────────────────
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isSelf(uid) { return signedIn() && request.auth.uid == uid; }
+
+    function isOwnerAccount() {
+      return signedIn()
+        && request.auth.token.email == 'joseffretland@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+    function isAdmin() {
+      return isOwnerAccount()
+        || (signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
-    function isSelf(uid) {
-      return signedIn() && request.auth.uid == uid;
+    function profilePath(uid) { return /databases/$(database)/documents/users/$(uid); }
+    // Active = has a profile that isn't banned or scheduled for deletion.
+    function isActive() {
+      return signedIn()
+        && exists(profilePath(request.auth.uid))
+        && get(profilePath(request.auth.uid)).data.get('status', 'active') == 'active';
     }
 
-    function isString(value, minLen, maxLen) {
-      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    // ── Value helpers ───────────────────────────────────────────────
+    function isString(v, minLen, maxLen) { return v is string && v.size() >= minLen && v.size() <= maxLen; }
+    function isHex(c) { return c is string && c.matches('^#[0-9a-fA-F]{6}$'); }
+    function validColors(l, maxCount) {
+      return l is list && l.size() >= 1 && l.size() <= maxCount
+        && isHex(l[0])
+        && (l.size() < 2 || isHex(l[1]))
+        && (l.size() < 3 || isHex(l[2]))
+        && (l.size() < 4 || isHex(l[3]))
+        && (l.size() < 5 || isHex(l[4]))
+        && (l.size() < 6 || isHex(l[5]));
+    }
+    function validAngle(a) { return a is int && a >= 0 && a <= 360; }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function unchanged(key) { return !request.resource.data.diff(resource.data).affectedKeys().hasAny([key]); }
+    function nullOrString(v, maxLen) { return v == null || isString(v, 1, maxLen); }
+
+    // Reserved and abusive words are blocked from usernames (the client
+    // filters a longer list; this is the database-level backstop).
+    function cleanUsername(name) {
+      return name.matches('^[a-z0-9_.]{3,20}$')
+        && !name.matches('^[._].*|.*[._]$')
+        && !name.matches('.*(admin|chatify|support|system|moderator|official|staff|webify|root|security|helpdesk).*')
+        && !name.matches('.*(fuck|shit|bitch|cunt|nigg|fagg|retard|rape|nazi|hitler|whore|slut|kike|spic|chink|tranny|porn|pedo).*');
     }
 
-    function changedOnly(keys) {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    // ── Profiles ────────────────────────────────────────────────────
+    function validBanner(b) {
+      return b is map
+        && b.keys().hasOnly(['type', 'colors', 'angle', 'version'])
+        && b.type in ['gradient', 'image']
+        && validColors(b.colors, 4)
+        && validAngle(b.angle)
+        && b.version is int;
+    }
+    function validNameStyle(s) {
+      return s is map
+        && s.keys().hasOnly(['font', 'colors', 'angle'])
+        && isString(s.font, 1, 32)
+        && validColors(s.colors, 4)
+        && validAngle(s.angle);
+    }
+    function validTag(t) {
+      return t is map
+        && t.keys().hasOnly(['text', 'colors', 'icon'])
+        && t.text is string && t.text.matches('^[A-Za-z0-9]{2,6}$')
+        && validColors(t.colors, 4)
+        && (t.icon == null || isString(t.icon, 1, 16));
+    }
+    function validProfile(d) {
+      return d.keys().hasOnly(['username', 'displayName', 'nameStyle', 'bio', 'statusText', 'avatarThumb', 'avatarPreset', 'avatarVersion', 'banner', 'equippedTag', 'badges', 'status', 'dmPolicy', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['username', 'displayName', 'nameStyle', 'bio', 'statusText', 'avatarThumb', 'avatarPreset', 'avatarVersion', 'banner', 'equippedTag', 'badges', 'status', 'dmPolicy', 'createdAt', 'updatedAt'])
+        && d.username is string && d.username.matches('^[a-z0-9_.]{3,20}$')
+        && isString(d.displayName, 1, 32)
+        && validNameStyle(d.nameStyle)
+        && isString(d.bio, 0, 190)
+        && isString(d.statusText, 0, 60)
+        && (d.avatarThumb == null || isString(d.avatarThumb, 1, 60000))
+        && nullOrString(d.avatarPreset, 24)
+        && d.avatarVersion is int
+        && validBanner(d.banner)
+        && d.badges is list && d.badges.size() <= 12
+        && d.status in ['active', 'banned', 'deleting']
+        && d.dmPolicy in ['everyone', 'nobody']
+        && d.updatedAt == request.time;
+    }
+    // An equipped Name Tag must come from a server the user belongs to
+    // and match that server's current tag exactly.
+    function validEquippedTag(uid, t) {
+      return t == null || (
+        t is map && t.keys().hasOnly(['serverId', 'text', 'colors', 'icon'])
+        && t.serverId is string
+        && exists(/databases/$(database)/documents/users/$(uid)/servers/$(t.serverId))
+        && get(/databases/$(database)/documents/servers/$(t.serverId)).data.nameTag != null
+        && get(/databases/$(database)/documents/servers/$(t.serverId)).data.nameTag.text == t.text
+        && get(/databases/$(database)/documents/servers/$(t.serverId)).data.nameTag.colors == t.colors
+        && get(/databases/$(database)/documents/servers/$(t.serverId)).data.nameTag.icon == t.icon);
+    }
+    function ownsUsername(uid, name) {
+      return getAfter(/databases/$(database)/documents/usernames/$(name)).data.uid == uid;
+    }
+    // The protected owner is identified by their immutable /admins record
+    // (only the verified owner account can ever create it).
+    function isProtectedOwnerProfile(uid) {
+      return exists(/databases/$(database)/documents/admins/$(uid))
+        && get(/databases/$(database)/documents/admins/$(uid)).data.protected == true;
     }
 
-    // DM ids are "<uidA>_<uidB>"; membership is checked from the id itself.
-    function isDmMember(dmId) {
-      return signedIn() && request.auth.uid in dmId.split('_');
-    }
-
-    function canAccessConv(coll, convId) {
-      return (coll == 'channels' && signedIn())
-        || (coll == 'dms' && isDmMember(convId));
-    }
-
-    // ── users/{uid} ─────────────────────────────────────────────────
-    function validUserProfile(data) {
-      return data.keys().hasOnly(['displayName', 'photoURL', 'createdAt', 'updatedAt'])
-        && data.keys().hasAll(['displayName', 'photoURL', 'createdAt', 'updatedAt'])
-        && isString(data.displayName, 1, 40)
-        && (data.photoURL == null || isString(data.photoURL, 1, 2048))
-        && data.updatedAt == request.time;
+    match /usernames/{name} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && cleanUsername(name)
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.createdAt == request.time
+        && getAfter(profilePath(me())).data.username == name;
+      // Released when the owner switches usernames or deletes their profile.
+      allow delete: if (signedIn() && resource.data.uid == me()
+          && (!existsAfter(profilePath(me())) || getAfter(profilePath(me())).data.username != name))
+        || (isAdmin() && !existsAfter(profilePath(resource.data.uid)));
     }
 
     match /users/{uid} {
-      // Any signed-in user can look up profiles (needed to start chats).
       allow read: if signedIn();
-      allow create: if isSelf(uid)
-        && validUserProfile(request.resource.data)
-        && request.resource.data.createdAt == request.time;
-      allow update: if isSelf(uid)
-        && validUserProfile(request.resource.data)
-        && request.resource.data.createdAt == resource.data.createdAt;
-      allow delete: if isSelf(uid);
 
-      // Private read positions, used for unread badges.
+      // Onboarding: the profile and its username claim are written together.
+      allow create: if isSelf(uid)
+        && validProfile(request.resource.data)
+        && request.resource.data.status == 'active'
+        && request.resource.data.badges.size() == 0
+        && request.resource.data.equippedTag == null
+        && request.resource.data.createdAt == request.time
+        && ownsUsername(uid, request.resource.data.username);
+
+      allow update: if
+        // Migrating a v1 profile through onboarding.
+        (isSelf(uid) && !('username' in resource.data)
+          && validProfile(request.resource.data)
+          && request.resource.data.status == 'active'
+          && request.resource.data.badges.size() == 0
+          && request.resource.data.equippedTag == null
+          && ownsUsername(uid, request.resource.data.username))
+        // Owner edits.
+        || (isSelf(uid) && ('username' in resource.data)
+          && validProfile(request.resource.data)
+          && unchanged('badges') && unchanged('createdAt')
+          && resource.data.status != 'banned'
+          && request.resource.data.status in ['active', 'deleting']
+          && (unchanged('username') || ownsUsername(uid, request.resource.data.username))
+          && (unchanged('equippedTag') || validEquippedTag(uid, request.resource.data.equippedTag)))
+        // Moderation by Chatify admins (never against the protected owner).
+        || (isAdmin() && !isSelf(uid) && !isProtectedOwnerProfile(uid)
+          && validProfile(request.resource.data)
+          && changedOnly(['displayName', 'bio', 'statusText', 'badges', 'status', 'avatarThumb', 'avatarPreset', 'updatedAt'])
+          && request.resource.data.status in ['active', 'banned', resource.data.status]);
+
+      allow delete: if isSelf(uid)
+        || (isAdmin() && get(/databases/$(database)/documents/usersPrivate/$(uid)).data.get('deletionScheduledAt', null) != null
+            && get(/databases/$(database)/documents/usersPrivate/$(uid)).data.deletionScheduledAt < request.time);
+
+      match /servers/{sid} {
+        allow read: if signedIn();
+        allow create: if isSelf(uid)
+          && request.resource.data.keys().hasOnly(['joinedAt'])
+          && request.resource.data.joinedAt == request.time
+          && existsAfter(/databases/$(database)/documents/servers/$(sid)/members/$(uid));
+        allow delete: if isSelf(uid)
+          || (!existsAfter(/databases/$(database)/documents/servers/$(sid)/members/$(uid))
+              && isServerAdmin(sid));
+      }
+
       match /reads/{convKey} {
         allow read, delete: if isSelf(uid);
         allow create, update: if isSelf(uid)
-          && convKey.matches('^(c|d)_[A-Za-z0-9_-]{1,140}$')
+          && convKey.matches('^(s|d|g)_[A-Za-z0-9_~-]{1,200}$')
+          && request.resource.data.keys().hasOnly(['at'])
+          && request.resource.data.at == request.time;
+      }
+
+      match /blocked/{other} {
+        allow read, delete: if isSelf(uid);
+        allow create: if isSelf(uid) && other != uid
           && request.resource.data.keys().hasOnly(['at'])
           && request.resource.data.at == request.time;
       }
     }
 
-    // ── presence/{uid} ──────────────────────────────────────────────
+    // ── Private account data (email never leaves here) ─────────────
+    match /usersPrivate/{uid} {
+      allow read: if isSelf(uid) || isAdmin();
+      allow create: if isSelf(uid)
+        && request.resource.data.keys().hasOnly(['email', 'deletionScheduledAt', 'createdAt'])
+        && request.resource.data.email == request.auth.token.get('email', null)
+        && request.resource.data.deletionScheduledAt == null
+        && request.resource.data.createdAt == request.time;
+      // The only change an owner may make is scheduling (exactly 14 days
+      // out) or cancelling deletion, or refreshing their email from the token.
+      allow update: if isSelf(uid)
+        && changedOnly(['deletionScheduledAt', 'email'])
+        && request.resource.data.email == request.auth.token.get('email', null)
+        && (request.resource.data.deletionScheduledAt == null
+            || (request.resource.data.deletionScheduledAt is timestamp
+                && request.resource.data.deletionScheduledAt > request.time + duration.value(14, 'd') - duration.value(10, 'm')
+                && request.resource.data.deletionScheduledAt < request.time + duration.value(14, 'd') + duration.value(10, 'm')));
+      allow delete: if isSelf(uid)
+        || (isAdmin() && resource.data.deletionScheduledAt != null && resource.data.deletionScheduledAt < request.time);
+    }
+
+    match /userMedia/{uid}/items/{kind} {
+      allow read: if signedIn();
+      allow create, update: if isSelf(uid)
+        && kind in ['avatar', 'banner']
+        && request.resource.data.keys().hasOnly(['data', 'updatedAt'])
+        && isString(request.resource.data.data, 1, 900000)
+        && request.resource.data.data.matches('^data:image/(webp|png|jpeg);base64,.*')
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isSelf(uid) || isAdmin();
+    }
+
+    // ── Presence ────────────────────────────────────────────────────
     match /presence/{uid} {
       allow read: if signedIn();
       allow create, update: if isSelf(uid)
@@ -103,53 +283,207 @@ service cloud.firestore {
       allow delete: if isSelf(uid);
     }
 
-    // ── channels/{channelId} ────────────────────────────────────────
-    match /channels/{channelId} {
+    // ── Servers ─────────────────────────────────────────────────────
+    function memberPath(sid, uid) { return /databases/$(database)/documents/servers/$(sid)/members/$(uid); }
+    function isMember(sid) { return signedIn() && exists(memberPath(sid, request.auth.uid)); }
+    function roleOf(sid) { return get(memberPath(sid, request.auth.uid)).data.role; }
+    function isServerAdmin(sid) { return isMember(sid) && roleOf(sid) in ['owner', 'admin']; }
+    function isServerMod(sid) { return isMember(sid) && roleOf(sid) in ['owner', 'admin', 'moderator']; }
+    // Post-write role check (covers creating a server and its first channel in one batch).
+    function isServerAdminAfter(sid) {
+      return signedIn() && existsAfter(memberPath(sid, request.auth.uid))
+        && getAfter(memberPath(sid, request.auth.uid)).data.role in ['owner', 'admin'];
+    }
+    function serverPath(sid) { return /databases/$(database)/documents/servers/$(sid); }
+
+    function validServer(d) {
+      return d.keys().hasOnly(['name', 'description', 'icon', 'banner', 'ownerId', 'rateLimit', 'nameTag', 'suspended', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['name', 'description', 'icon', 'banner', 'ownerId', 'rateLimit', 'nameTag', 'suspended', 'createdAt', 'updatedAt'])
+        && isString(d.name, 2, 50)
+        && isString(d.description, 0, 300)
+        && (d.icon == null || (isString(d.icon, 1, 150000) && d.icon.matches('^data:image/(webp|png|jpeg);base64,.*')))
+        && validBanner(d.banner)
+        && d.rateLimit is int && d.rateLimit >= 10 && d.rateLimit <= 256
+        && (d.nameTag == null || validTag(d.nameTag))
+        && d.suspended is bool
+        && d.updatedAt == request.time;
+    }
+
+    match /servers/{sid} {
+      // Server metadata is public so invites and profile cards can preview it.
       allow read: if signedIn();
 
-      allow create: if signedIn()
-        && channelId.matches('^[a-z0-9][a-z0-9-]{0,31}$')
-        && request.resource.data.keys().hasOnly(['name', 'description', 'createdBy', 'createdAt', 'lastMessageAt'])
-        && request.resource.data.name == channelId
-        && isString(request.resource.data.description, 0, 200)
-        && request.resource.data.createdBy == request.auth.uid
+      allow create: if isActive()
+        && validServer(request.resource.data)
+        && request.resource.data.ownerId == me()
+        && request.resource.data.suspended == false
         && request.resource.data.createdAt == request.time
-        && request.resource.data.lastMessageAt == request.time;
+        && getAfter(memberPath(sid, me())).data.role == 'owner';
 
-      // Anyone may bump lastMessageAt when posting; the creator may edit the description.
-      allow update: if signedIn() && (
-        (changedOnly(['lastMessageAt']) && request.resource.data.lastMessageAt == request.time)
-        || (resource.data.createdBy == request.auth.uid
-            && changedOnly(['description'])
-            && isString(request.resource.data.description, 0, 200))
-      );
+      allow update: if
+        (isServerAdmin(sid)
+          && validServer(request.resource.data)
+          && changedOnly(['name', 'description', 'icon', 'banner', 'rateLimit', 'nameTag', 'updatedAt']))
+        || (isAdmin()
+          && validServer(request.resource.data)
+          && changedOnly(['name', 'description', 'icon', 'suspended', 'updatedAt']));
 
-      allow delete: if false;
+      allow delete: if (signedIn() && resource.data.ownerId == me()) || isAdmin();
+
+      match /members/{uid} {
+        allow read: if isMember(sid) || isAdmin();
+
+        allow create: if isSelf(uid)
+          && request.resource.data.keys().hasOnly(['role', 'joinedAt', 'inviteCode'])
+          && request.resource.data.joinedAt == request.time
+          && (
+            // The creator becomes the owner while creating the server.
+            (request.resource.data.role == 'owner'
+              && request.resource.data.inviteCode == null
+              && !exists(serverPath(sid))
+              && getAfter(serverPath(sid)).data.ownerId == uid)
+            // Everyone else joins with a valid, unexpired invite.
+            || (request.resource.data.role == 'member'
+              && isActive()
+              && request.resource.data.inviteCode is string
+              && exists(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode))
+              && get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.serverId == sid
+              && (get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.expiresAt == null
+                  || get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.expiresAt > request.time)
+              && get(serverPath(sid)).data.suspended == false
+              && !exists(/databases/$(database)/documents/servers/$(sid)/bans/$(uid)))
+          );
+
+        // Owners manage admins; admins manage moderators and members.
+        allow update: if isServerAdmin(sid)
+          && changedOnly(['role'])
+          && resource.data.role != 'owner'
+          && request.resource.data.role in ['admin', 'moderator', 'member']
+          && (roleOf(sid) == 'owner'
+              || (resource.data.role in ['moderator', 'member'] && request.resource.data.role in ['moderator', 'member']));
+
+        allow delete: if
+          (isSelf(uid) && resource.data.role != 'owner')
+          || (isServerAdmin(sid) && resource.data.role != 'owner'
+              && (roleOf(sid) == 'owner' || resource.data.role in ['moderator', 'member']))
+          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+      }
+
+      match /channels/{cid} {
+        allow read: if isMember(sid);
+        allow create: if isServerAdminAfter(sid)
+          && cid.matches('^[a-z0-9][a-z0-9-]{0,31}$')
+          && request.resource.data.keys().hasOnly(['name', 'description', 'position', 'createdAt', 'lastMessageAt'])
+          && request.resource.data.name == cid
+          && isString(request.resource.data.description, 0, 200)
+          && request.resource.data.position is int
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.lastMessageAt == request.time;
+        allow update: if
+          (isMember(sid) && changedOnly(['lastMessageAt']) && request.resource.data.lastMessageAt == request.time)
+          || (isServerAdmin(sid) && changedOnly(['description', 'position'])
+              && isString(request.resource.data.description, 0, 200) && request.resource.data.position is int);
+        allow delete: if isServerAdmin(sid)
+          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+
+        match /messages/{mid} {
+          allow read: if isMember(sid);
+          // Every message must be paired with a rate-limit tick in the same
+          // batch, and only one message can match that tick.
+          allow create: if isMember(sid) && isActive()
+            && validNewMessage(request.resource.data)
+            && getAfter(/databases/$(database)/documents/servers/$(sid)/rate/$(me())).data.last == request.time
+            && getAfter(/databases/$(database)/documents/servers/$(sid)/rate/$(me())).data.lastMessage == cid + '/' + mid;
+          allow update: if isMember(sid) && (onlyOwnReactionChanged() || validAuthorEdit());
+          allow delete: if isMember(sid) && (resource.data.authorId == me() || isServerMod(sid));
+
+          match /files/{fileId} {
+            allow read: if isMember(sid);
+            allow create: if isMember(sid) && validInlineFile();
+            allow delete: if isMember(sid) && (resource.data.authorId == me() || isServerMod(sid));
+          }
+        }
+
+        match /typing/{uid} {
+          allow read: if isMember(sid);
+          allow create, update: if isMember(sid) && isSelf(uid) && validTyping();
+          allow delete: if isSelf(uid);
+        }
+      }
+
+      // Anti-spam: a fixed one-minute window per user per server, capped at
+      // the server's rateLimit (10–256 messages/minute).
+      match /rate/{uid} {
+        allow read: if isSelf(uid);
+        allow create, update: if isSelf(uid) && isMember(sid)
+          && request.resource.data.keys().hasOnly(['windowStart', 'count', 'last', 'lastMessage'])
+          && request.resource.data.last == request.time
+          && isString(request.resource.data.lastMessage, 3, 200)
+          && request.resource.data.count is int
+          && request.resource.data.count <= get(serverPath(sid)).data.rateLimit
+          && (
+            // Start a new window (first message, or the previous window has ended).
+            (request.resource.data.windowStart == request.time
+              && request.resource.data.count == 1
+              && (resource == null || request.time >= resource.data.windowStart + duration.value(60, 's')))
+            // Count another message in the current window.
+            || (resource != null
+              && request.resource.data.windowStart == resource.data.windowStart
+              && request.resource.data.count == resource.data.count + 1)
+          );
+        allow delete: if get(serverPath(sid)).data.ownerId == me();
+      }
+
+      match /bans/{uid} {
+        allow read: if isServerMod(sid) || isSelf(uid);
+        allow create: if isServerAdmin(sid) && !isSelf(uid)
+          && request.resource.data.keys().hasOnly(['by', 'at'])
+          && request.resource.data.by == me()
+          && request.resource.data.at == request.time
+          && (!exists(memberPath(sid, uid)) || get(memberPath(sid, uid)).data.role != 'owner');
+        allow delete: if isServerAdmin(sid)
+          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+      }
+
+      match /invites/{code} {
+        allow read: if isServerMod(sid);
+        allow create: if isServerMod(sid)
+          && request.resource.data.keys().hasOnly(['code', 'createdBy', 'createdAt', 'expiresAt'])
+          && request.resource.data.code == code
+          && request.resource.data.createdBy == me()
+          && request.resource.data.createdAt == request.time
+          && (request.resource.data.expiresAt == null || request.resource.data.expiresAt is timestamp)
+          && existsAfter(/databases/$(database)/documents/invites/$(code));
+        allow delete: if isServerMod(sid)
+          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+      }
+
+      match /media/{kind} {
+        allow read: if signedIn();
+        allow create, update: if isServerAdmin(sid)
+          && kind == 'banner'
+          && request.resource.data.keys().hasOnly(['data', 'updatedAt'])
+          && isString(request.resource.data.data, 1, 900000)
+          && request.resource.data.data.matches('^data:image/(webp|png|jpeg);base64,.*')
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isServerAdmin(sid) || isAdmin();
+      }
     }
 
-    // ── dms/{dmId} ──────────────────────────────────────────────────
-    match /dms/{dmId} {
-      allow get: if isDmMember(dmId);
-      // Listing is only possible with an array-contains query on my uid.
-      allow list: if signedIn() && request.auth.uid in resource.data.members;
-
-      allow create: if isDmMember(dmId)
-        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'lastMessageAt'])
-        && request.resource.data.members is list
-        && request.resource.data.members.size() == 2
-        && request.resource.data.members[0] < request.resource.data.members[1]
-        && request.resource.data.members[0] + '_' + request.resource.data.members[1] == dmId
+    match /invites/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if code.matches('^[A-Za-z0-9]{6,12}$')
+        && request.resource.data.keys().hasOnly(['serverId', 'createdBy', 'createdAt', 'expiresAt'])
+        && isServerMod(request.resource.data.serverId)
+        && request.resource.data.createdBy == me()
         && request.resource.data.createdAt == request.time
-        && request.resource.data.lastMessageAt == request.time;
-
-      allow update: if isDmMember(dmId)
-        && changedOnly(['lastMessageAt'])
-        && request.resource.data.lastMessageAt == request.time;
-
-      allow delete: if false;
+        && (request.resource.data.expiresAt == null || request.resource.data.expiresAt is timestamp);
+      allow delete: if isServerMod(resource.data.serverId)
+        || (!existsAfter(serverPath(resource.data.serverId)) && get(serverPath(resource.data.serverId)).data.ownerId == me());
     }
 
-    // ── Messages (shared by channels and DMs) ───────────────────────
+    // ── Messages (shared shape) ─────────────────────────────────────
     function validNewMessage(d) {
       return d.keys().hasOnly(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments'])
         && d.keys().hasAll(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments'])
@@ -160,16 +494,14 @@ service cloud.firestore {
         && (d.replyTo == null || (
               d.replyTo is map
               && d.replyTo.keys().hasOnly(['id', 'authorId', 'text'])
-              && isString(d.replyTo.id, 1, 64)
+              && isString(d.replyTo.id, 1, 128)
               && isString(d.replyTo.authorId, 1, 128)
               && isString(d.replyTo.text, 0, 200)))
         && d.reactions is map && d.reactions.size() == 0
         && d.attachments is list && d.attachments.size() <= 10
         && (d.text.size() > 0 || d.attachments.size() > 0);
     }
-
-    // Reactions are stored per user: reactions.<uid> = [emoji, …].
-    // Anyone in the conversation may change only their own entry.
+    // reactions.<uid> = [emoji or <:custom:id> tokens]; only your own entry.
     function onlyOwnReactionChanged() {
       let uid = request.auth.uid;
       let after = request.resource.data.reactions;
@@ -178,44 +510,228 @@ service cloud.firestore {
         && after.diff(resource.data.reactions).affectedKeys().hasOnly([uid])
         && (!(uid in after) || (after[uid] is list && after[uid].size() > 0 && after[uid].size() <= 20));
     }
-
     function validAuthorEdit() {
       return resource.data.authorId == request.auth.uid
         && changedOnly(['text', 'editedAt'])
         && isString(request.resource.data.text, 0, 4000)
         && request.resource.data.editedAt == request.time;
     }
+    function validInlineFile() {
+      return request.resource.data.keys().hasOnly(['authorId', 'name', 'type', 'size', 'data'])
+        && request.resource.data.authorId == request.auth.uid
+        && isString(request.resource.data.name, 1, 120)
+        && isString(request.resource.data.type, 1, 100)
+        && request.resource.data.size is int
+        && request.resource.data.size <= 716800
+        && isString(request.resource.data.data, 1, 960000);
+    }
+    function validTyping() {
+      return request.resource.data.keys().hasOnly(['name', 'at'])
+        && isString(request.resource.data.name, 0, 40)
+        && request.resource.data.at == request.time;
+    }
 
-    match /{coll}/{convId}/messages/{messageId} {
-      allow read: if canAccessConv(coll, convId);
-      allow create: if canAccessConv(coll, convId) && validNewMessage(request.resource.data);
-      allow update: if canAccessConv(coll, convId) && (onlyOwnReactionChanged() || validAuthorEdit());
-      allow delete: if canAccessConv(coll, convId) && resource.data.authorId == request.auth.uid;
+    // ── Direct messages (members only — no admin access) ────────────
+    function isDmMember(dmId) { return signedIn() && request.auth.uid in dmId.split('_'); }
+    function dmOther(dmId) {
+      let parts = dmId.split('_');
+      return parts[0] == request.auth.uid ? parts[1] : parts[0];
+    }
+    function notBlockedBy(other) {
+      return !exists(/databases/$(database)/documents/users/$(other)/blocked/$(request.auth.uid));
+    }
 
-      // Inline file bytes (used when Firebase Storage isn't enabled).
-      match /files/{fileId} {
-        allow read: if canAccessConv(coll, convId);
-        allow create: if canAccessConv(coll, convId)
-          && request.resource.data.keys().hasOnly(['authorId', 'name', 'type', 'size', 'data'])
-          && request.resource.data.authorId == request.auth.uid
-          && isString(request.resource.data.name, 1, 120)
-          && isString(request.resource.data.type, 1, 100)
-          && request.resource.data.size is int
-          && request.resource.data.size <= 716800
-          && isString(request.resource.data.data, 1, 960000);
-        allow delete: if canAccessConv(coll, convId) && resource.data.authorId == request.auth.uid;
+    match /dms/{dmId} {
+      allow get: if isDmMember(dmId);
+      allow list: if signedIn() && request.auth.uid in resource.data.members;
+      allow create: if isDmMember(dmId) && isActive()
+        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'lastMessageAt'])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && request.resource.data.members[0] + '_' + request.resource.data.members[1] == dmId
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastMessageAt == request.time
+        && get(profilePath(dmOther(dmId))).data.get('dmPolicy', 'everyone') == 'everyone'
+        && notBlockedBy(dmOther(dmId));
+      allow update: if isDmMember(dmId)
+        && changedOnly(['lastMessageAt'])
+        && request.resource.data.lastMessageAt == request.time;
+      allow delete: if false;
+
+      match /messages/{mid} {
+        allow read: if isDmMember(dmId);
+        allow create: if isDmMember(dmId) && isActive()
+          && validNewMessage(request.resource.data)
+          && notBlockedBy(dmOther(dmId));
+        allow update: if isDmMember(dmId) && (onlyOwnReactionChanged() || validAuthorEdit());
+        allow delete: if isDmMember(dmId) && resource.data.authorId == me();
+
+        match /files/{fileId} {
+          allow read: if isDmMember(dmId);
+          allow create: if isDmMember(dmId) && validInlineFile();
+          allow delete: if isDmMember(dmId) && resource.data.authorId == me();
+        }
+      }
+
+      match /typing/{uid} {
+        allow read: if isDmMember(dmId);
+        allow create, update: if isDmMember(dmId) && isSelf(uid) && validTyping();
+        allow delete: if isSelf(uid);
       }
     }
 
-    // ── Typing indicators ───────────────────────────────────────────
-    match /{coll}/{convId}/typing/{uid} {
-      allow read: if canAccessConv(coll, convId);
-      allow create, update: if canAccessConv(coll, convId)
-        && isSelf(uid)
-        && request.resource.data.keys().hasOnly(['name', 'at'])
-        && isString(request.resource.data.name, 0, 40)
-        && request.resource.data.at == request.time;
-      allow delete: if canAccessConv(coll, convId) && isSelf(uid);
+    // ── Group chats: 2–10 members (members only — no admin access) ──
+    function groupPath(gid) { return /databases/$(database)/documents/groupChats/$(gid); }
+    function isGroupMember(gid) { return signedIn() && request.auth.uid in get(groupPath(gid)).data.members; }
+    function validGroup(d) {
+      return d.keys().hasOnly(['name', 'icon', 'members', 'ownerId', 'createdAt', 'updatedAt', 'lastMessageAt'])
+        && isString(d.name, 0, 50)
+        && (d.icon == null || (isString(d.icon, 1, 150000) && d.icon.matches('^data:image/(webp|png|jpeg);base64,.*')))
+        && d.members is list && d.members.size() >= 2 && d.members.size() <= 10
+        && d.members.toSet().size() == d.members.size()
+        && d.ownerId in d.members;
+    }
+
+    match /groupChats/{gid} {
+      allow get, list: if signedIn() && request.auth.uid in resource.data.members;
+      allow create: if isActive()
+        && validGroup(request.resource.data)
+        && request.resource.data.ownerId == me()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.lastMessageAt == request.time;
+      allow update: if signedIn() && request.auth.uid in resource.data.members && (
+        (changedOnly(['lastMessageAt']) && request.resource.data.lastMessageAt == request.time)
+        || (validGroup(request.resource.data)
+            && changedOnly(['name', 'icon', 'members', 'ownerId', 'updatedAt'])
+            && request.resource.data.updatedAt == request.time
+            // Only the owner removes others; anyone may leave.
+            && (resource.data.ownerId == me()
+                || resource.data.members.toSet().difference(request.resource.data.members.toSet()).hasOnly([me()]))
+            // Ownership can only be handed over by the current owner.
+            && (unchanged('ownerId') || resource.data.ownerId == me()))
+      );
+      allow delete: if signedIn() && resource.data.ownerId == me();
+
+      match /messages/{mid} {
+        allow read: if isGroupMember(gid);
+        allow create: if isGroupMember(gid) && isActive() && validNewMessage(request.resource.data);
+        allow update: if isGroupMember(gid) && (onlyOwnReactionChanged() || validAuthorEdit());
+        allow delete: if isGroupMember(gid) && resource.data.authorId == me();
+
+        match /files/{fileId} {
+          allow read: if isGroupMember(gid);
+          allow create: if isGroupMember(gid) && validInlineFile();
+          allow delete: if isGroupMember(gid) && resource.data.authorId == me();
+        }
+      }
+
+      match /typing/{uid} {
+        allow read: if isGroupMember(gid);
+        allow create, update: if isGroupMember(gid) && isSelf(uid) && validTyping();
+        allow delete: if isSelf(uid);
+      }
+    }
+
+    // ── Custom emojis ───────────────────────────────────────────────
+    match /customEmojis/{id} {
+      allow read: if signedIn();
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(['name', 'ownerType', 'ownerId', 'createdBy', 'data', 'createdAt'])
+        && request.resource.data.name is string && request.resource.data.name.matches('^[a-z0-9_]{2,32}$')
+        && request.resource.data.createdBy == me()
+        && ((request.resource.data.ownerType == 'user' && request.resource.data.ownerId == me())
+            || (request.resource.data.ownerType == 'server' && isServerAdmin(request.resource.data.ownerId)))
+        && isString(request.resource.data.data, 1, 90000)
+        && request.resource.data.data.matches('^data:image/(webp|png|gif);base64,.*')
+        && request.resource.data.createdAt == request.time;
+      allow delete: if (signedIn() && resource.data.createdBy == me())
+        || (resource.data.ownerType == 'server' && isServerAdmin(resource.data.ownerId))
+        || isAdmin();
+    }
+
+    // ── Support tickets & reports ───────────────────────────────────
+    function ticketPath(tid) { return /databases/$(database)/documents/supportTickets/$(tid); }
+
+    match /supportTickets/{tid} {
+      allow get: if signedIn() && (resource.data.uid == me() || isAdmin());
+      allow list: if signedIn() && (resource.data.uid == me() || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'type', 'subject', 'status', 'reportId', 'createdAt', 'updatedAt', 'lastMessageAt', 'lastFromAdmin'])
+        && request.resource.data.uid == me()
+        && request.resource.data.type in ['bug', 'report', 'question', 'feedback']
+        && isString(request.resource.data.subject, 1, 120)
+        && request.resource.data.status == 'open'
+        && nullOrString(request.resource.data.reportId, 128)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.lastMessageAt == request.time
+        && request.resource.data.lastFromAdmin == false;
+      allow update: if
+        (isAdmin() && changedOnly(['status', 'updatedAt', 'lastMessageAt', 'lastFromAdmin'])
+          && request.resource.data.status in ['open', 'in-progress', 'resolved']
+          && request.resource.data.updatedAt == request.time)
+        || (signedIn() && resource.data.uid == me()
+          && changedOnly(['status', 'updatedAt', 'lastMessageAt', 'lastFromAdmin'])
+          && (request.resource.data.status == resource.data.status || request.resource.data.status in ['open', 'resolved'])
+          && request.resource.data.lastFromAdmin == false
+          && request.resource.data.updatedAt == request.time);
+      allow delete: if false;
+
+      match /messages/{mid} {
+        allow read: if signedIn() && (get(ticketPath(tid)).data.uid == me() || isAdmin());
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['authorId', 'text', 'fromAdmin', 'createdAt'])
+          && request.resource.data.authorId == me()
+          && isString(request.resource.data.text, 1, 4000)
+          && request.resource.data.createdAt == request.time
+          && ((getAfter(ticketPath(tid)).data.uid == me() && request.resource.data.fromAdmin == false)
+              || (isAdmin() && request.resource.data.fromAdmin == true));
+        allow update, delete: if false;
+      }
+    }
+
+    match /reports/{rid} {
+      allow get, list: if signedIn() && (resource.data.reporterId == me() || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['reporterId', 'targetType', 'targetId', 'targetLabel', 'reason', 'details', 'excerpt', 'ticketId', 'status', 'createdAt'])
+        && request.resource.data.reporterId == me()
+        && request.resource.data.targetType in ['user', 'server', 'message', 'bug', 'other']
+        && isString(request.resource.data.targetId, 0, 300)
+        && isString(request.resource.data.targetLabel, 0, 200)
+        && isString(request.resource.data.reason, 1, 60)
+        && isString(request.resource.data.details, 0, 2000)
+        && isString(request.resource.data.excerpt, 0, 500)
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time
+        && getAfter(ticketPath(request.resource.data.ticketId)).data.uid == me();
+      allow update: if isAdmin() && changedOnly(['status'])
+        && request.resource.data.status in ['open', 'in-progress', 'resolved'];
+      allow delete: if false;
+    }
+
+    // ── Admins (protected owner record can never change) ────────────
+    match /admins/{aid} {
+      allow read: if isSelf(aid) || isAdmin();
+      allow create: if isOwnerAccount()
+        && request.resource.data.keys().hasOnly(['role', 'email', 'protected', 'addedBy', 'addedAt'])
+        && request.resource.data.addedBy == me()
+        && request.resource.data.addedAt == request.time
+        && (
+          // The owner syncs their own permanent Super Admin record.
+          (aid == me() && request.resource.data.role == 'super'
+            && request.resource.data.protected == true
+            && request.resource.data.email == 'joseffretland@gmail.com')
+          // The owner promotes someone else to Admin.
+          || (aid != me() && request.resource.data.role == 'admin'
+            && request.resource.data.protected == false
+            && request.resource.data.email == null)
+        );
+      allow update: if false;
+      allow delete: if isOwnerAccount()
+        && resource.data.protected == false
+        && resource.data.role != 'super';
     }
 
     // ── Everything else: denied ─────────────────────────────────────

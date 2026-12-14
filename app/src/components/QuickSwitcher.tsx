@@ -4,7 +4,7 @@ import { SearchIcon } from "./Icons";
 
 export interface SwitcherItem {
   id: string;
-  group: "Channels" | "People" | "Themes" | "Actions";
+  group: "Servers" | "Channels" | "People" | "Themes" | "Actions";
   label: string;
   hint?: string;
   icon: ReactNode;
@@ -38,7 +38,7 @@ export function QuickSwitcher({ open, onClose, items }: { open: boolean; onClose
 
   const results = useMemo(() => {
     const s = q.trim().toLowerCase();
-    const order = ["Channels", "People", "Themes", "Actions"];
+    const order = ["Servers", "Channels", "People", "Themes", "Actions"];
     return items
       .map((it) => ({ it, s: score(it, s) }))
       .filter((x) => x.s > 0)
@@ -87,7 +87,7 @@ export function QuickSwitcher({ open, onClose, items }: { open: boolean; onClose
           >
             <div className="q">
               <SearchIcon />
-              <input autoFocus placeholder="Jump to a channel, person, or theme…" value={q} onChange={(e) => setQ(e.target.value)} />
+              <input autoFocus placeholder="Jump to a server, channel, person, or theme…" value={q} onChange={(e) => setQ(e.target.value)} />
               <span className="kbd">Esc</span>
             </div>
             <div className="results" ref={listRef}>

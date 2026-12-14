@@ -3,7 +3,16 @@
 Fast, content-first, distraction-free desktop chat. Electron + React on the desktop, Firebase (`webify-studio`) for auth and real-time data, GitHub Releases for distribution, and a download website on Vercel.
 
 - **Website:** https://chatify-desktop.vercel.app
-- **Download:** [latest Windows installer](https://github.com/warkhora/Chatify/releases/latest/download/Chatify-Setup.exe)
+- **Download:** [latest release](https://github.com/warkhora/Chatify/releases/latest): Windows (`Chatify-Setup.exe`), macOS (Apple Silicon and Intel `.dmg` / `.zip`), Linux (`.AppImage` / `.deb`)
+
+## What's in 2.0
+
+- **Onboarding** after sign-up: unique `@username` (checked live against `/usernames`), styled display name (font + color or 1–4 color gradient), avatar and banner (uploaded and compressed, or presets). Email stays private in `/usersPrivate`.
+- **Servers** with icon, banner, description, channels, invite links (`chatify://invite/CODE` or `https://chatify-desktop.vercel.app/invite/CODE`), roles and moderators, and a per-server message rate limit (default 96/min, 10–256) enforced in the client and in the rules.
+- **Group chats** of 2–10 people with name, icon, typing indicators and unread counts.
+- **Name Tags** (2–6 characters, gradient and icon) that members collect and equip, plus **custom emoji** for users and servers, `:shortcodes:` and reactions.
+- **Profile cards**, a **360° theme creator** (Light Tint, Dark Tint, Pure Color), settings, 14-day account deletion, support tickets and an admin panel.
+- **Privacy guarantee:** nobody, including admins and the owner, can read DMs or group chats. This is enforced in `firestore.rules` and covered by `tests/rules.test.mjs`.
 
 ## Repository layout
 
@@ -25,7 +34,11 @@ npm install
 npm run dev        # Vite + Electron with hot reload
 npm run build      # typecheck + production bundles
 npm run dist       # Windows NSIS installer -> app/release/Chatify-Setup.exe
+npm run dist:mac   # macOS dmg + zip, arm64 and x64 (run on a Mac)
+npm run dist:linux # AppImage + deb (run on Linux)
 ```
+
+Local testing against the Firebase emulators (never production): put `VITE_FIREBASE_EMULATORS=1` in `app/.env.emulator`, start the emulators with `firebase emulators:start --only auth,firestore,storage --project demo-chatify`, then run `npx vite --mode emulator`.
 
 Architecture notes:
 
@@ -42,7 +55,12 @@ Every Firestore path the app uses is documented at the top of `firestore.rules`.
 firebase deploy --only firestore:rules
 ```
 
-The rules deny everything by default; each path is opened explicitly and every write is shape-checked.
+The rules deny everything by default; each path is opened explicitly and every write is shape-checked. Test them against the emulator before deploying:
+
+```sh
+cd tests && npm install && cd ..
+firebase emulators:exec --only firestore --project demo-chatify "node --test tests/rules.test.mjs"
+```
 
 ## Website
 
@@ -56,8 +74,8 @@ The Vercel project `chatify` has its root directory set to `web/`, so pushes to 
 
 ## Releasing
 
-1. Bump `version` in `app/package.json`.
-2. `cd app && npm run dist`
-3. `gh release create vX.Y.Z app/release/Chatify-Setup.exe --title "Chatify X.Y.Z" --notes "…"`
+1. Bump `version` in `app/package.json` and commit.
+2. `gh release create vX.Y.Z --title "Chatify X.Y.Z" --notes "…"` (optionally attach a locally built `app/release/Chatify-Setup.exe`).
+3. `.github/workflows/release.yml` then builds Windows, macOS and Linux on native GitHub runners and attaches every installer to the release. It can also be started by hand from the Actions tab with a tag.
 
-The website's download button always resolves to the latest release's `.exe`.
+The website reads the latest release from the GitHub API, picks the right installer for the visitor's OS, and lists all the others. macOS and Linux builds are unsigned, so the site shows first-launch notes for Gatekeeper and SmartScreen.

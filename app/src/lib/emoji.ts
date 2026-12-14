@@ -1,42 +1,173 @@
+import { collection, deleteDoc, doc, getDoc, onSnapshot, query, serverTimestamp, setDoc, where } from "firebase/firestore";
+import groups from "unicode-emoji-json/data-by-group.json";
+import { db } from "./firebase";
+import type { CustomEmoji } from "./types";
+
+/* ---------------- Unicode emoji ---------------- */
+
+export interface EmojiEntry {
+  char: string;
+  /** Shortcode name, e.g. "grinning_face" */
+  slug: string;
+  name: string;
+}
+
 export interface EmojiCategory {
   id: string;
   label: string;
-  /** "emoji name keywords" entries, space separated after the emoji */
-  items: string[];
+  icon: string;
+  items: EmojiEntry[];
 }
 
-const raw: Array<[string, string, string]> = [
-  ["smileys", "Smileys", `😀 grinning happy|😃 smiley happy|😄 smile happy|😁 grin|😆 laughing|😅 sweat smile|🤣 rofl laugh|😂 joy tears laugh|🙂 slight smile|🙃 upside down|😉 wink|😊 blush|😇 innocent halo|🥰 love hearts|😍 heart eyes|🤩 star struck|😘 kiss|😋 yum|😛 tongue|😜 wink tongue|🤪 zany crazy|🤗 hug|🤭 oops|🤫 shush|🤔 thinking|🤐 zipper|🤨 raised eyebrow|😐 neutral|😑 expressionless|😶 no mouth|😏 smirk|😒 unamused|🙄 eye roll|😬 grimace|😌 relieved|😔 pensive|😪 sleepy|😴 sleeping|😷 mask|🤒 sick|🤯 mind blown|🥳 party|😎 cool sunglasses|🤓 nerd|🧐 monocle|😕 confused|😟 worried|😮 open mouth wow|😲 astonished|🥺 pleading|😢 cry sad|😭 sob|😱 scream|😤 triumph|😡 angry|🤬 cursing|💀 skull dead|🤡 clown|👻 ghost|👽 alien|🤖 robot`],
-  ["gestures", "People", `👍 thumbs up yes|👎 thumbs down no|👌 ok|🤌 pinched|✌️ peace|🤞 fingers crossed|🤟 love you|🤘 rock|🤙 call me|👈 left|👉 right|👆 up|👇 down|☝️ point|👋 wave hi bye|🤚 raised back|✋ hand|🖖 vulcan|👏 clap|🙌 raised hands|👐 open hands|🤲 palms|🤝 handshake|🙏 pray thanks please|✍️ writing|💪 muscle strong|🧠 brain|👀 eyes look|👁️ eye|🫡 salute|🫶 heart hands|🤷 shrug|🤦 facepalm|🙋 raising hand|🙇 bow|💁 info|🧑‍💻 developer coder|🎅 santa`],
-  ["hearts", "Hearts", `❤️ red heart love|🧡 orange heart|💛 yellow heart|💚 green heart|💙 blue heart|💜 purple heart|🖤 black heart|🤍 white heart|🤎 brown heart|💔 broken heart|❣️ heart exclamation|💕 two hearts|💞 revolving hearts|💓 beating heart|💗 growing heart|💖 sparkling heart|💘 cupid|💝 gift heart|💯 hundred|💢 anger|💥 boom|💫 dizzy|💦 sweat|💨 dash|🔥 fire lit|✨ sparkles|⭐ star|🌟 glowing star|⚡ zap lightning|🌈 rainbow`],
-  ["nature", "Nature", `🐶 dog|🐱 cat|🐭 mouse|🦊 fox|🐻 bear|🐼 panda|🐨 koala|🐯 tiger|🦁 lion|🐸 frog|🐵 monkey|🐧 penguin|🐦 bird|🦄 unicorn|🐝 bee|🦋 butterfly|🐢 turtle|🐙 octopus|🐬 dolphin|🐳 whale|🦈 shark|🌵 cactus|🌲 tree|🌴 palm|🍀 clover luck|🍁 maple|🌸 blossom|🌻 sunflower|🌙 moon|☀️ sun|☁️ cloud|❄️ snow|🌊 wave ocean`],
-  ["food", "Food", `🍎 apple|🍊 orange|🍋 lemon|🍌 banana|🍉 watermelon|🍇 grapes|🍓 strawberry|🍑 peach|🍍 pineapple|🥑 avocado|🌶️ pepper hot|🍞 bread|🧀 cheese|🍔 burger|🍟 fries|🍕 pizza|🌮 taco|🍣 sushi|🍜 ramen|🍩 donut|🍪 cookie|🎂 cake birthday|🍫 chocolate|🍿 popcorn|☕ coffee|🍵 tea|🧋 boba|🍺 beer|🍷 wine|🥂 cheers`],
-  ["activity", "Activity", `⚽ soccer|🏀 basketball|🏈 football|⚾ baseball|🎾 tennis|🏐 volleyball|🎱 pool|🏓 ping pong|🎮 game controller|🕹️ joystick|🎲 dice|♟️ chess|🎯 target bullseye|🎳 bowling|🏆 trophy win|🥇 gold medal|🎉 party tada|🎊 confetti|🎈 balloon|🎁 gift|🎵 music note|🎶 notes|🎧 headphones|🎤 microphone|🎸 guitar|🎨 art palette|🎬 movie|📸 camera|🚀 rocket launch|✈️ plane`],
-  ["objects", "Objects", `💻 laptop|🖥️ desktop|⌨️ keyboard|🖱️ mouse|📱 phone|🔋 battery|🔌 plug|💡 idea bulb|🔦 flashlight|📚 books|📝 memo note|✏️ pencil|📌 pin|📎 paperclip|✂️ scissors|🔒 lock|🔑 key|🔨 hammer|🛠️ tools|⚙️ gear settings|🧪 test tube|🔭 telescope|📦 package|📅 calendar|⏰ alarm|⌛ hourglass|💰 money|💎 gem|🧭 compass|🗺️ map`],
-  ["symbols", "Symbols", `✅ check done|☑️ checkbox|✔️ check mark|❌ cross no|❎ cross box|➕ plus|➖ minus|❓ question|❗ exclamation|⚠️ warning|🚫 prohibited|⛔ no entry|🔴 red circle|🟠 orange circle|🟡 yellow circle|🟢 green circle|🔵 blue circle|🟣 purple circle|⚫ black circle|⚪ white circle|🔺 triangle up|🔻 triangle down|💬 speech|💭 thought|🗨️ chat|🔔 bell|🔕 muted|🆗 ok button|🆕 new|🆒 cool|🔝 top|♻️ recycle|🔁 repeat|➡️ arrow right|⬅️ arrow left`],
-];
+type RawGroup = { name: string; slug: string; emojis: { emoji: string; name: string; slug: string }[] };
 
-export const EMOJI_CATEGORIES: EmojiCategory[] = raw.map(([id, label, list]) => ({ id, label, items: list.split("|") }));
+const ICONS: Record<string, string> = {
+  smileys_emotion: "😀",
+  people_body: "👋",
+  animals_nature: "🐻",
+  food_drink: "🍕",
+  travel_places: "✈️",
+  activities: "⚽",
+  objects: "💡",
+  symbols: "❤️",
+  flags: "🏁",
+};
 
-export const ALL_EMOJI = EMOJI_CATEGORIES.flatMap((c) =>
-  c.items.map((entry) => {
-    const [char, ...words] = entry.split(" ");
-    return { char, keywords: words.join(" ") };
-  }),
-);
+export const EMOJI_CATEGORIES: EmojiCategory[] = (groups as RawGroup[])
+  .filter((g) => g.slug !== "component")
+  .map((g) => ({
+    id: g.slug,
+    label: g.name.replace(" & ", " & "),
+    icon: ICONS[g.slug] ?? g.emojis[0]?.emoji ?? "•",
+    items: g.emojis.map((e) => ({ char: e.emoji, slug: e.slug, name: e.name })),
+  }));
+
+export const ALL_EMOJI: EmojiEntry[] = EMOJI_CATEGORIES.flatMap((c) => c.items);
+
+/** Popular aliases people type out of habit. */
+const ALIASES: Record<string, string> = {
+  smile: "😄", grin: "😁", joy: "😂", laughing: "😆", wink: "😉", heart: "❤️", thumbsup: "👍", "+1": "👍", thumbsdown: "👎", "-1": "👎",
+  fire: "🔥", tada: "🎉", party: "🥳", rocket: "🚀", eyes: "👀", thinking: "🤔", sob: "😭", cry: "😢", clap: "👏", pray: "🙏",
+  ok: "👌", wave: "👋", sparkles: "✨", star: "⭐", "100": "💯", skull: "💀", sunglasses: "😎", heart_eyes: "😍", shrug: "🤷",
+  check: "✅", x: "❌", warning: "⚠️", muscle: "💪", coffee: "☕", pizza: "🍕", beer: "🍺", poop: "💩", ghost: "👻", robot: "🤖",
+};
+
+const BY_SLUG = new Map<string, string>();
+for (const e of ALL_EMOJI) BY_SLUG.set(e.slug, e.char);
+for (const [k, v] of Object.entries(ALIASES)) if (!BY_SLUG.has(k)) BY_SLUG.set(k, v);
+
+export const emojiForShortcode = (code: string) => BY_SLUG.get(code.toLowerCase()) ?? null;
+
+export function searchEmoji(q: string, max = 80): EmojiEntry[] {
+  const s = q.trim().toLowerCase().replace(/^:/, "").replace(/\s+/g, "_");
+  if (!s) return [];
+  const starts: EmojiEntry[] = [];
+  const contains: EmojiEntry[] = [];
+  for (const [alias, char] of Object.entries(ALIASES)) if (alias.startsWith(s)) starts.push({ char, slug: alias, name: alias });
+  for (const e of ALL_EMOJI) {
+    if (e.slug.startsWith(s)) starts.push(e);
+    else if (e.slug.includes(s) || e.name.includes(q.trim().toLowerCase())) contains.push(e);
+    if (starts.length >= max) break;
+  }
+  const seen = new Set<string>();
+  return [...starts, ...contains].filter((e) => (seen.has(e.char) ? false : (seen.add(e.char), true))).slice(0, max);
+}
 
 export const QUICK_REACTIONS = ["👍", "❤️", "😂", "🎉", "😮", "🔥"];
 
-const RECENT_KEY = "chatify.recentEmoji.v1";
+const RECENT_KEY = "chatify.recentEmoji.v2";
 export function recentEmoji(): string[] {
   try {
     const v = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
-    return Array.isArray(v) ? v.slice(0, 16) : [];
+    return Array.isArray(v) ? v.slice(0, 24) : [];
   } catch {
     return [];
   }
 }
 export function pushRecentEmoji(e: string) {
-  const list = [e, ...recentEmoji().filter((x) => x !== e)].slice(0, 16);
+  const list = [e, ...recentEmoji().filter((x) => x !== e)].slice(0, 24);
   localStorage.setItem(RECENT_KEY, JSON.stringify(list));
+}
+
+/* ---------------- Custom emoji ---------------- */
+
+/** Custom emoji are stored in text as <:name:id> tokens. */
+export const CUSTOM_TOKEN_RE = /<:([a-z0-9_]{2,32}):([A-Za-z0-9]{6,40})>/g;
+export const customToken = (e: Pick<CustomEmoji, "name" | "id">) => `<:${e.name}:${e.id}>`;
+export function parseCustomToken(s: string): { name: string; id: string } | null {
+  const m = /^<:([a-z0-9_]{2,32}):([A-Za-z0-9]{6,40})>$/.exec(s);
+  return m ? { name: m[1], id: m[2] } : null;
+}
+export const EMOJI_NAME_RE = /^[a-z0-9_]{2,32}$/;
+
+export function toCustomEmoji(id: string, d: Record<string, unknown>): CustomEmoji {
+  return { id, name: String(d.name), ownerType: d.ownerType as CustomEmoji["ownerType"], ownerId: String(d.ownerId), createdBy: String(d.createdBy), data: String(d.data) };
+}
+
+const emojiCache = new Map<string, Promise<CustomEmoji | null>>();
+const resolved = new Map<string, CustomEmoji | null>();
+
+export function primeEmoji(list: CustomEmoji[]) {
+  for (const e of list) {
+    resolved.set(e.id, e);
+    emojiCache.set(e.id, Promise.resolve(e));
+  }
+}
+export const peekCustomEmoji = (id: string) => resolved.get(id);
+
+export function loadCustomEmoji(id: string) {
+  if (!emojiCache.has(id)) {
+    emojiCache.set(
+      id,
+      getDoc(doc(db, "customEmojis", id))
+        .then((s) => {
+          const v = s.exists() ? toCustomEmoji(s.id, s.data()) : null;
+          resolved.set(id, v);
+          return v;
+        })
+        .catch(() => null),
+    );
+  }
+  return emojiCache.get(id)!;
+}
+
+export function watchCustomEmojis(ownerType: "user" | "server", ownerId: string, cb: (list: CustomEmoji[]) => void) {
+  return onSnapshot(
+    query(collection(db, "customEmojis"), where("ownerType", "==", ownerType), where("ownerId", "==", ownerId)),
+    (s) => {
+      const list = s.docs.map((d) => toCustomEmoji(d.id, d.data())).sort((a, b) => a.name.localeCompare(b.name));
+      primeEmoji(list);
+      cb(list);
+    },
+    () => cb([]),
+  );
+}
+
+export async function createCustomEmoji(uid: string, ownerType: "user" | "server", ownerId: string, name: string, data: string) {
+  if (!EMOJI_NAME_RE.test(name)) throw new Error("Emoji names use 2–32 lowercase letters, numbers, or underscores.");
+  const ref = doc(collection(db, "customEmojis"));
+  await setDoc(ref, { name, ownerType, ownerId, createdBy: uid, data, createdAt: serverTimestamp() });
+  return ref.id;
+}
+
+export const deleteCustomEmoji = (id: string) => deleteDoc(doc(db, "customEmojis", id));
+
+/**
+ * Converts :shortcodes: in outgoing text into Unicode emoji or custom tokens.
+ * Code spans and code blocks are left alone.
+ */
+export function expandShortcodes(text: string, custom: CustomEmoji[]) {
+  const byName = new Map(custom.map((e) => [e.name, e]));
+  return text
+    .split(/(```[\s\S]*?```|`[^`\n]*`)/g)
+    .map((part, i) => {
+      if (i % 2 === 1) return part;
+      return part.replace(/(^|[^<\w]):([a-z0-9_+-]{2,40}):/gi, (all, pre: string, code: string) => {
+        const c = byName.get(code.toLowerCase());
+        if (c) return `${pre}${customToken(c)}`;
+        const u = emojiForShortcode(code);
+        return u ? `${pre}${u}` : all;
+      });
+    })
+    .join("");
 }

@@ -35,6 +35,37 @@ app.setAppUserModelId("com.warkhora.chatify");
 
 let win: BrowserWindow | null = null;
 
+/* ---------- chatify:// deep links (invites) ---------- */
+const DEEP_LINK_SCHEME = "chatify";
+if (process.defaultApp && process.argv.length >= 2) {
+  app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME, process.execPath, [join(process.cwd(), process.argv[1])]);
+} else {
+  app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME);
+}
+const findDeepLink = (argv: string[]) => argv.find((a) => a.startsWith(`${DEEP_LINK_SCHEME}://`)) ?? null;
+let pendingDeepLink: string | null = findDeepLink(process.argv);
+
+function deliverDeepLink(url: string) {
+  if (!/^chatify:\/\/invite\/[A-Za-z0-9]{6,12}\/?$/.test(url)) return;
+  if (win && !win.webContents.isLoading()) {
+    win.webContents.send("deeplink", url);
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  } else {
+    pendingDeepLink = url;
+  }
+}
+// macOS delivers links through open-url (also before the app is ready).
+app.on("open-url", (e, url) => {
+  e.preventDefault();
+  deliverDeepLink(url);
+});
+ipcMain.handle("deeplink:take", () => {
+  const url = pendingDeepLink;
+  pendingDeepLink = null;
+  return url;
+});
+
 function isSafeExternal(url: string) {
   try {
     const u = new URL(url);
@@ -308,7 +339,9 @@ ipcMain.handle("link:preview", async (_e, rawUrl: string): Promise<LinkPreview |
 });
 
 /* ---------- Lifecycle ---------- */
-app.on("second-instance", () => {
+app.on("second-instance", (_e, argv) => {
+  const link = findDeepLink(argv);
+  if (link) deliverDeepLink(link);
   if (win) {
     if (win.isMinimized()) win.restore();
     win.focus();
