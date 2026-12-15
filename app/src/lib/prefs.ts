@@ -8,10 +8,16 @@ export interface Prefs {
   showMemberList: boolean;
   compactMode: boolean;
   reduceMotion: boolean;
+  /** Show the profile pane beside 1-on-1 DMs. */
+  showDmInfo: boolean;
+  /** auto = Online while active, Inactive when idle. Either way you show as Offline once disconnected. */
+  presenceMode: "auto" | "online" | "away";
+  /** Domains whose links open without the confirmation dialog. */
+  trustedDomains: string[];
 }
 
 const KEY = "chatify.prefs.v2";
-const DEFAULTS: Prefs = { desktopNotifications: true, flashTaskbar: true, notifyServers: true, notifyDms: true, showMemberList: true, compactMode: false, reduceMotion: false };
+const DEFAULTS: Prefs = { desktopNotifications: true, flashTaskbar: true, notifyServers: true, notifyDms: true, showMemberList: true, compactMode: false, reduceMotion: false, showDmInfo: true, presenceMode: "auto", trustedDomains: [] };
 
 let current: Prefs = (() => {
   try {

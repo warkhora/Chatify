@@ -94,6 +94,63 @@ export interface Presence {
 
 export type ServerRole = "owner" | "admin" | "moderator" | "member";
 
+/** Everything a server role can grant. Rank 100 (the owner) has all of them. */
+export const PERMISSIONS = [
+  { id: "manageServer", label: "Manage server", desc: "Edit name, icon, banner, theme, onboarding and anti-spam." },
+  { id: "manageChannels", label: "Manage channels", desc: "Create, edit and delete channels." },
+  { id: "manageRoles", label: "Manage roles", desc: "Create roles and assign them to members ranked below you." },
+  { id: "manageInvites", label: "Manage invites", desc: "Create and revoke invite links." },
+  { id: "kickMembers", label: "Kick members", desc: "Remove members ranked below you." },
+  { id: "banMembers", label: "Ban members", desc: "Ban members ranked below you." },
+  { id: "deleteMessages", label: "Delete messages", desc: "Delete other people's messages." },
+  { id: "editMessages", label: "Edit messages", desc: "Edit other people's messages." },
+  { id: "deleteImages", label: "Delete images", desc: "Remove images and files from other people's messages." },
+  { id: "manageEmojis", label: "Manage emojis", desc: "Add and remove custom server emojis." },
+] as const;
+export type Permission = (typeof PERMISSIONS)[number]["id"];
+export const ALL_PERMISSIONS = PERMISSIONS.map((p) => p.id) as Permission[];
+
+export const OWNER_RANK = 100;
+export const MEMBER_RANK = 1;
+export const EXPLORER_RANK = 0;
+export const MAX_ROLE_RANK = 99;
+
+export interface Role {
+  id: string;
+  name: string;
+  color: string;
+  rank: number;
+  perms: Permission[];
+  icon: string | null;
+}
+
+export interface ServerTheme {
+  colors: string[];
+  angle: number;
+  mode: "light" | "dark" | "pure";
+}
+
+export interface ServerOnboarding {
+  enabled: boolean;
+  rolesEnabled: boolean;
+  rolesTitle: string;
+  roleOptions: string[];
+  maxRoles: number;
+  notificationsEnabled: boolean;
+  customizationsEnabled: boolean;
+}
+
+export type ServerNotifyLevel = "all" | "announcements" | "none";
+
+/** A member's own choices for one server (private, synced). */
+export interface ServerPrefs {
+  notify: ServerNotifyLevel;
+  useTag: boolean;
+  useEmojis: boolean;
+  useTheme: boolean;
+  onboarded: boolean;
+}
+
 export interface Server {
   id: string;
   name: string;
@@ -103,15 +160,27 @@ export interface Server {
   ownerId: string;
   rateLimit: number;
   nameTag: NameTag | null;
+  theme: ServerTheme | null;
   suspended: boolean;
   createdAt?: Timestamp | null;
 }
 
 export interface ServerMember {
   uid: string;
+  /** Legacy v2 role; rank and perms below are what counts. */
   role: ServerRole;
+  roleId: string;
+  rank: number;
+  perms: Permission[];
+  /** Up to 3 roles picked during server onboarding. */
+  tags: string[];
   joinedAt?: Timestamp | null;
 }
+
+export type ChannelType = "text" | "announcement" | "feedback";
+export type ChannelHistory = "full" | "since-open";
+
+export const HISTORY_CAP: Record<ChannelType, number> = { text: 500, announcement: 100, feedback: 250 };
 
 export interface Channel {
   id: string;
@@ -119,6 +188,12 @@ export interface Channel {
   name: string;
   description: string;
   position: number;
+  type: ChannelType;
+  /** Role ids allowed to post. Empty means every member ranked 1 or higher. */
+  postRoles: string[];
+  /** Whether people who can't post can still read the channel. */
+  readPublic: boolean;
+  history: ChannelHistory;
   lastMessageAt?: Timestamp | null;
 }
 
@@ -141,6 +216,18 @@ export interface DirectMessage {
   id: string;
   members: [string, string];
   lastMessageAt?: Timestamp | null;
+}
+
+/* ---------------- Friends ---------------- */
+
+export interface Friendship {
+  /** Same id as the DM: the two uids sorted and joined with "_". */
+  id: string;
+  members: [string, string];
+  requester: string;
+  status: "pending" | "accepted";
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export interface GroupChat {
@@ -184,6 +271,14 @@ export interface Message {
   reactions?: Record<string, string[]>;
   attachments?: Attachment[];
   pending?: boolean;
+  /** DM sent while the friend request was pending: hidden from the recipient until accepted. */
+  held?: boolean;
+  /** "post" in announcement channels, "feedback" in feedback channels. */
+  kind?: "msg" | "post" | "feedback";
+  title?: string;
+  url?: string;
+  replyCount?: number;
+  lastReplyAt?: Timestamp | null;
 }
 
 export interface TypingEntry {

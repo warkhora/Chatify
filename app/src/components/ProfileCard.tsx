@@ -1,10 +1,9 @@
-import { doc, onSnapshot } from "firebase/firestore";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
-import { db } from "../lib/firebase";
-import { blockUser, loadUserMedia, unblockUser } from "../lib/profile";
+import { acceptFriend, blockUser, friendState, pairId, removeFriend, sendFriendRequest, unblockUser, useSocial } from "../lib/friends";
+import { loadUserMedia } from "../lib/profile";
 import { toServer, watchServerIds } from "../lib/servers";
-import { effectivePresence, useLiveDocs, usePresence, useUser } from "../lib/store";
+import { effectivePresence, PRESENCE_LABEL, useLiveDocs, usePresence, useUser } from "../lib/store";
 import { bannerCss } from "../lib/style";
 import { Avatar, AvatarFrame, BadgeRow, NameTagChip, StyledName } from "./Avatar";
 import { CopyIcon, EditIcon, FlagIcon, LockIcon, XIcon } from "./Icons";
@@ -62,7 +61,7 @@ export function ProfileDrawer({
   );
 }
 
-function ProfileBody({
+export function ProfileBody({
   uid,
   me,
   myServerIds,
@@ -71,10 +70,13 @@ function ProfileBody({
   onMessage,
   onReport,
   onEditProfile,
+  pane,
 }: {
   uid: string;
   me: string;
   myServerIds: string[];
+  /** Shown as the DM side pane rather than a drawer. */
+  pane?: boolean;
   onClose: () => void;
   onOpenServer: (sid: string) => void;
   onMessage: (uid: string) => void;
@@ -87,12 +89,21 @@ function ProfileBody({
   const [fullAvatar, setFullAvatar] = useState<string | null>(null);
   const [bannerImage, setBannerImage] = useState<string | null>(null);
   const [serverIds, setServerIds] = useState<string[]>([]);
-  const [blocked, setBlocked] = useState(false);
+  const social = useSocial();
+  const blocked = social.blocked.has(uid);
+  const fstate = friendState(social.friends.get(pairId(me, uid)), me);
+  const [busy, setBusy] = useState(false);
   const isMe = uid === me;
   const hidden = user?.status === "deleting";
 
   useEffect(() => watchServerIds(uid, setServerIds), [uid]);
-  useEffect(() => (isMe ? undefined : onSnapshot(doc(db, "users", me, "blocked", uid), (s) => setBlocked(s.exists()), () => {})), [uid, me, isMe]);
+  const act = (fn: () => Promise<unknown>, ok: string) => {
+    setBusy(true);
+    void fn()
+      .then(() => toast(ok))
+      .catch((e) => toast(e instanceof Error && !e.message.startsWith("Firebase") ? e.message : "That didn't work. Try again.", "error"))
+      .finally(() => setBusy(false));
+  };
   useEffect(() => {
     setFullAvatar(null);
     if (user && user.avatarVersion > 0 && user.avatarThumb && !hidden) void loadUserMedia(uid, "avatar", user.avatarVersion).then(setFullAvatar);
@@ -128,10 +139,10 @@ function ProfileBody({
   const frameColors = user.nameStyle.colors.length > 1 ? user.nameStyle.colors : user.banner.colors.length > 1 ? user.banner.colors : ["#7c5cff", "#22d3ee", "#f472b6"];
 
   return (
-    <div className="pd">
+    <div className={`pd ${pane ? "pane" : ""}`}>
       <div className="pd-banner" style={bannerImage ? { backgroundImage: `url(${bannerImage})` } : bannerCss(user.banner)}>
         <motion.div className="pd-shine" initial={{ x: "-120%" }} animate={{ x: "120%" }} transition={{ duration: 1.4, ease: [0.22, 1, 0.36, 1], delay: 0.15 }} />
-        <button className="icon-btn pd-close" onClick={onClose} aria-label="Close profile">
+        <button className="icon-btn pd-close" onClick={onClose} aria-label={pane ? "Hide profile pane" : "Close profile"}>
           <XIcon />
         </button>
       </div>
@@ -147,6 +158,7 @@ function ProfileBody({
         </motion.div>
         <motion.div className="pd-handle" variants={item}>
           {hidden ? "This account is scheduled for deletion." : `@${user.username}`}
+          {!hidden && !blocked && <span className={`pd-presence ${st}`}>· {PRESENCE_LABEL[st]}</span>}
           {!hidden && (
             <button
               className="icon-btn"
@@ -226,16 +238,55 @@ function ProfileBody({
           ) : (
             !hidden && (
               <>
-                <button className="btn primary" onClick={() => onMessage(uid)} disabled={blocked}>
-                  Message
-                </button>
+                {blocked ? null : fstate === "friends" ? (
+                  !pane && (
+                    <button className="btn primary" onClick={() => onMessage(uid)}>
+                      Message
+                    </button>
+                  )
+                ) : fstate === "incoming" ? (
+                  <>
+                    <button className="btn primary" disabled={busy} onClick={() => act(() => acceptFriend(pairId(me, uid)), "You're now friends")}>
+                      Accept request
+                    </button>
+                    <button className="btn secondary" disabled={busy} onClick={() => act(() => removeFriend(pairId(me, uid)), "Request declined")}>
+                      Decline
+                    </button>
+                  </>
+                ) : fstate === "outgoing" ? (
+                  <>
+                    {!pane && (
+                      <button className="btn primary" onClick={() => onMessage(uid)}>
+                        Message
+                      </button>
+                    )}
+                    <button className="btn secondary" disabled={busy} onClick={() => act(() => removeFriend(pairId(me, uid)), "Friend request cancelled")}>
+                      Cancel request
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="btn primary"
+                    disabled={busy}
+                    onClick={() =>
+                      act(async () => {
+                        await sendFriendRequest(me, uid);
+                        if (!pane) onMessage(uid);
+                      }, "Friend request sent")
+                    }
+                  >
+                    Add friend
+                  </button>
+                )}
+                {fstate === "friends" && !blocked && (
+                  <button className="btn secondary" disabled={busy} onClick={() => act(() => removeFriend(pairId(me, uid)), "Removed from friends")}>
+                    Unfriend
+                  </button>
+                )}
                 <button
-                  className="btn secondary"
-                  onClick={() =>
-                    void (blocked ? unblockUser(me, uid) : blockUser(me, uid))
-                      .then(() => toast(blocked ? "Unblocked" : "Blocked. They can't message you anymore."))
-                      .catch(() => toast("Couldn't update your block list.", "error"))
-                  }
+                  className={`btn ${blocked ? "secondary" : "danger"}`}
+                  disabled={busy}
+                  onClick={() => act(() => (blocked ? unblockUser(me, uid) : blockUser(me, uid)), blocked ? "Unblocked" : "Blocked. They can't message or befriend you.")}
                 >
                   {blocked ? "Unblock" : "Block"}
                 </button>

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, net, protocol, session, shell } from "electron";
+import { app, BrowserWindow, ipcMain, net, powerMonitor, protocol, session, shell } from "electron";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -164,7 +164,23 @@ ipcMain.handle("window:is-maximized", () => win?.isMaximized() ?? false);
 ipcMain.on("window:flash", () => {
   if (win && !win.isFocused()) win.flashFrame(true);
 });
+ipcMain.on("window:show", () => {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
 ipcMain.handle("app:version", () => app.getVersion());
+
+/* ---------- Power state for presence (sleep / lock / idle) ---------- */
+ipcMain.handle("power:idle-seconds", () => powerMonitor.getSystemIdleTime());
+const sendPower = (state: "suspend" | "resume" | "lock" | "unlock") => win?.webContents.send("power", state);
+app.whenReady().then(() => {
+  powerMonitor.on("suspend", () => sendPower("suspend"));
+  powerMonitor.on("resume", () => sendPower("resume"));
+  powerMonitor.on("lock-screen", () => sendPower("lock"));
+  powerMonitor.on("unlock-screen", () => sendPower("unlock"));
+});
 ipcMain.handle("shell:open-external", (_e, url: string) => {
   if (isSafeExternal(url)) return shell.openExternal(url);
 });

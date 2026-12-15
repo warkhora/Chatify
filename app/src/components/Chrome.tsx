@@ -9,6 +9,12 @@ export function LiquidGlassDefs() {
         <feGaussianBlur in="noise" stdDeviation="2.5" result="smooth" />
         <feDisplacementMap in="SourceGraphic" in2="smooth" scale="22" xChannelSelector="R" yChannelSelector="G" />
       </filter>
+      {/* Composer glass: a faint ripple, applied inside backdrop-filter so it only bends what's behind the bar. */}
+      <filter id="composer-glass" x="0" y="0" width="100%" height="100%" colorInterpolationFilters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.012 0.03" numOctaves={1} seed={7} result="noise" />
+        <feGaussianBlur in="noise" stdDeviation="1.6" result="smooth" />
+        <feDisplacementMap in="SourceGraphic" in2="smooth" scale="7" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
     </svg>
   );
 }

@@ -643,6 +643,9 @@ function Philosophy() {
     { ic: "⚡", t: "Speed is a feature", d: "A lean client and real-time sync mean messages appear instantly — even on modest hardware." },
     { ic: "🫧", t: "Calm by design", d: "Content first, chrome second. No pop-ups, no feeds, no noise competing for your attention." },
     { ic: "🎁", t: "Nothing paywalled", d: "Themes, reactions, files, and every quality-of-life touch are included. Free, for everyone." },
+    { ic: "🤝", t: "Friends first", d: "Only friends can DM you. Messages sent before a request is accepted wait, undelivered, until it is." },
+    { ic: "🛡️", t: "Roles with real ranks", d: "Ranks from 0 to 100 and fine-grained permissions, enforced by the database, not just the app." },
+    { ic: "📣", t: "Channels with purpose", d: "Text, announcement and feedback channels, onboarding questions, and server themes you can opt into." },
   ];
   return (
     <section className="block" id="philosophy">

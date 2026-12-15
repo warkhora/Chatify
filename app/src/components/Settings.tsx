@@ -1,10 +1,10 @@
 import { sendEmailVerification, signOut, type User } from "firebase/auth";
-import { collection, onSnapshot } from "firebase/firestore";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { BADGES } from "../lib/admin";
 import { createCustomEmoji, deleteCustomEmoji, watchCustomEmojis } from "../lib/emoji";
-import { auth, db } from "../lib/firebase";
+import { auth } from "../lib/firebase";
+import { useSocial } from "../lib/friends";
 import { AVATAR_FULL, AVATAR_THUMB, BANNER_IMAGE, EMOJI_IMAGE, compressImage, dataUrlBytes, pickImageFile } from "../lib/images";
 import { setPref, usePrefs, type Prefs } from "../lib/prefs";
 import { changeUsername, isUsernameAvailable, normalizeUsername, scheduleDeletion, setAvatar, setBanner, unblockUser, updateProfile, validateUsername } from "../lib/profile";
@@ -566,6 +566,16 @@ function NotificationsTab({ permission, onRequest }: { permission: NotificationP
         <Toggle on={prefs.notifyServers} onChange={set("notifyServers")} label="Server channels" />
         <Toggle on={prefs.flashTaskbar} onChange={set("flashTaskbar")} label="Flash the taskbar" desc="Highlights Chatify when it's in the background." />
       </Section>
+      <Section title="Presence" desc="You always show as Offline when Chatify is closed, asleep or disconnected, whatever you pick here.">
+        <div className="seg">
+          {(["auto", "online", "away"] as const).map((m) => (
+            <button key={m} className={prefs.presenceMode === m ? "on" : ""} onClick={() => setPref("presenceMode", m)}>
+              {m === "auto" ? "Automatic" : m === "online" ? "Always Online" : "Inactive"}
+            </button>
+          ))}
+        </div>
+        <p className="info-dim" style={{ marginTop: 6 }}>Automatic switches to Inactive (yellow) after 5 minutes without keyboard or mouse input, or when your computer is locked.</p>
+      </Section>
       <Section title="Keyboard shortcuts">
         <div className="shortcut-list">
           {SHORTCUTS.map(([k, d]) => (
@@ -592,8 +602,9 @@ function NotificationsTab({ permission, onRequest }: { permission: NotificationP
 
 function PrivacyTab({ me }: { me: UserProfile }) {
   const toast = useToast();
-  const [blocked, setBlocked] = useState<string[]>([]);
-  useEffect(() => onSnapshot(collection(db, "users", me.uid, "blocked"), (s) => setBlocked(s.docs.map((d) => d.id)), () => {}), [me.uid]);
+  const prefs = usePrefs();
+  const social = useSocial();
+  const blocked = useMemo(() => [...social.blocked], [social.blocked]);
   const users = useUsers(blocked);
   const badges = useMemo(() => me.badges.filter((b) => BADGES[b]), [me.badges]);
   return (
@@ -602,11 +613,11 @@ function PrivacyTab({ me }: { me: UserProfile }) {
         <Toggle
           on={me.dmPolicy === "everyone"}
           onChange={(v) => void updateProfile(me.uid, { dmPolicy: v ? "everyone" : "nobody" }).catch(() => toast("Couldn't update that setting.", "error"))}
-          label="Allow new direct messages"
-          desc="When off, nobody can start a new DM with you. Existing conversations keep working."
+          label="Allow friend requests"
+          desc="Only friends can message you. When off, nobody can send you a new friend request. Existing friends keep working."
         />
       </Section>
-      <Section title="Blocked users" desc="Blocked people can't start or continue a DM with you.">
+      <Section title="Blocked users" desc="Blocked people can't message you, send you friend requests, or see your messages in DMs. Their server messages are collapsed for you.">
         {blocked.length === 0 && <p className="dim">You haven't blocked anyone.</p>}
         {blocked.map((uid) => (
           <div key={uid} className="person static">
@@ -620,6 +631,19 @@ function PrivacyTab({ me }: { me: UserProfile }) {
             </button>
           </div>
         ))}
+      </Section>
+      <Section title="Trusted link domains" desc="Links to these sites open without asking first. Every other link shows a confirmation.">
+        {prefs.trustedDomains.length === 0 && <p className="dim">No trusted domains yet. Tick "Always trust" when you open a link to add one.</p>}
+        <div className="trusted-list">
+          {prefs.trustedDomains.map((d) => (
+            <span key={d} className="trusted-chip">
+              {d}
+              <button aria-label={`Stop trusting ${d}`} onClick={() => setPref("trustedDomains", prefs.trustedDomains.filter((x) => x !== d))}>
+                <XIcon width={12} height={12} />
+              </button>
+            </span>
+          ))}
+        </div>
       </Section>
       <Section title="How Chatify protects you">
         <ul className="privacy-list">

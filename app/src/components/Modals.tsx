@@ -3,10 +3,11 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { MAX_GROUP_MEMBERS, createGroup, leaveGroup, updateGroup, deleteGroup } from "../lib/chat";
 import { GROUP_ICON, SERVER_ICON, compressImage, pickImageFile } from "../lib/images";
 import { searchUsersByUsername } from "../lib/profile";
-import { createChannel, createServer, joinWithInvite, parseInviteCode, resolveInvite, slugifyChannel, type InvitePreview } from "../lib/servers";
+import { createChannel, createServer, joinWithInvite, parseInviteCode, resolveInvite, slugifyChannel, type ChannelOptions, type InvitePreview } from "../lib/servers";
 import { effectivePresence, usePresences, useUsers, visibleName } from "../lib/store";
 import { bannerCss } from "../lib/style";
-import type { GroupChat, UserProfile } from "../lib/types";
+import type { GroupChat, Role, UserProfile } from "../lib/types";
+import { ChannelOptionsFields, DEFAULT_CHANNEL_OPTIONS } from "./ChannelOptions";
 import { Avatar, StyledName, UserName } from "./Avatar";
 import { ImageIcon, XIcon } from "./Icons";
 
@@ -296,9 +297,24 @@ export function ServerIcon({ server, size = 48 }: { server: { name: string; icon
   );
 }
 
-export function NewChannelModal({ open, onClose, serverId, position, onCreated }: { open: boolean; onClose: () => void; serverId: string; position: number; onCreated: (id: string) => void }) {
+export function NewChannelModal({
+  open,
+  onClose,
+  serverId,
+  position,
+  roles,
+  onCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  serverId: string;
+  position: number;
+  roles: Role[];
+  onCreated: (id: string, data: ChannelOptions & { description: string; position: number }) => void;
+}) {
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
+  const [opts, setOpts] = useState<ChannelOptions>(DEFAULT_CHANNEL_OPTIONS);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const slug = slugifyChannel(name);
@@ -306,6 +322,7 @@ export function NewChannelModal({ open, onClose, serverId, position, onCreated }
     if (open) {
       setName("");
       setDesc("");
+      setOpts(DEFAULT_CHANNEL_OPTIONS);
       setError("");
     }
   }, [open]);
@@ -314,7 +331,8 @@ export function NewChannelModal({ open, onClose, serverId, position, onCreated }
     setBusy(true);
     setError("");
     try {
-      onCreated(await createChannel(serverId, name, desc, position));
+      const id = await createChannel(serverId, name, desc, position, opts);
+      onCreated(id, { ...opts, description: desc.trim(), position });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't create the channel.");
@@ -323,10 +341,10 @@ export function NewChannelModal({ open, onClose, serverId, position, onCreated }
     }
   }
   return (
-    <Modal open={open} onClose={onClose}>
+    <Modal open={open} onClose={onClose} className="modal wide">
       <form onSubmit={submit}>
         <h3>Create a channel</h3>
-        <p className="sub">Channels are visible to everyone in this server.</p>
+        <p className="sub">Pick a type, then choose who can post and read.</p>
         <div className="field">
           <label htmlFor="cname">Name</label>
           <input id="cname" className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. design-crit" maxLength={40} />
@@ -336,6 +354,7 @@ export function NewChannelModal({ open, onClose, serverId, position, onCreated }
           <label htmlFor="cdesc">Description (optional)</label>
           <input id="cdesc" className="input" value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="What's this channel about?" maxLength={200} />
         </div>
+        <ChannelOptionsFields value={opts} onChange={setOpts} roles={roles} />
         {error && <p className="error-text">{error}</p>}
         <div className="actions">
           <button type="button" className="btn secondary" onClick={onClose}>
@@ -352,7 +371,7 @@ export function NewChannelModal({ open, onClose, serverId, position, onCreated }
 
 /* ---------------- People search ---------------- */
 
-function usePeopleSearch(q: string, exclude: string[]) {
+export function usePeopleSearch(q: string, exclude: string[]) {
   const [results, setResults] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(false);
   const key = exclude.join(",");
@@ -375,7 +394,7 @@ function usePeopleSearch(q: string, exclude: string[]) {
   return { results, loading };
 }
 
-function PersonRow({ u, onClick, right }: { u: UserProfile; onClick: () => void; right?: ReactNode }) {
+export function PersonRow({ u, onClick, right }: { u: UserProfile; onClick: () => void; right?: ReactNode }) {
   return (
     <button className="person" onClick={onClick}>
       <Avatar user={u} size={36} />

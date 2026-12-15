@@ -8,7 +8,6 @@ import {
   getDoc,
   increment,
   limit,
-  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -22,6 +21,7 @@ import {
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 import { db } from "./firebase";
+import { resilientSnapshot } from "./live";
 import type { Attachment, ConvRef, DirectMessage, GroupChat, Message, RateState, ReplyRef, TypingEntry } from "./types";
 import { convKey } from "./types";
 
@@ -56,7 +56,7 @@ export async function openDm(me: string, other: string) {
     try {
       await setDoc(ref, { members: id.split("_"), createdAt: serverTimestamp(), lastMessageAt: serverTimestamp() });
     } catch (e) {
-      if ((e as { code?: string }).code === "permission-denied") throw new Error("This person isn't accepting direct messages.");
+      if ((e as { code?: string }).code === "permission-denied") throw new Error("You can only message friends. Send a friend request first.");
       throw e;
     }
   }
@@ -64,7 +64,7 @@ export async function openDm(me: string, other: string) {
 }
 
 export function watchDms(uid: string, cb: (dms: DirectMessage[]) => void) {
-  return onSnapshot(query(collection(db, "dms"), where("members", "array-contains", uid)), (snap) => {
+  return resilientSnapshot(query(collection(db, "dms"), where("members", "array-contains", uid)), (snap) => {
     const list = snap.docs.map((d) => ({ id: d.id, ...(d.data({ serverTimestamps: "estimate" }) as Omit<DirectMessage, "id">) }));
     list.sort((a, b) => (b.lastMessageAt?.toMillis() ?? 0) - (a.lastMessageAt?.toMillis() ?? 0));
     cb(list);
@@ -74,7 +74,7 @@ export function watchDms(uid: string, cb: (dms: DirectMessage[]) => void) {
 /* ---------------- Group chats (2–10 members) ---------------- */
 
 export function watchGroups(uid: string, cb: (groups: GroupChat[]) => void) {
-  return onSnapshot(query(collection(db, "groupChats"), where("members", "array-contains", uid)), (snap) => {
+  return resilientSnapshot(query(collection(db, "groupChats"), where("members", "array-contains", uid)), (snap) => {
     const list = snap.docs.map((d) => ({ id: d.id, ...(d.data({ serverTimestamps: "estimate" }) as Omit<GroupChat, "id">) }));
     list.sort((a, b) => (b.lastMessageAt?.toMillis() ?? 0) - (a.lastMessageAt?.toMillis() ?? 0));
     cb(list);
@@ -131,19 +131,37 @@ function toMessage(d: QueryDocumentSnapshot<DocumentData>): Message {
     reactions: data.reactions ?? {},
     attachments: data.attachments ?? [],
     pending: d.metadata.hasPendingWrites,
+    held: !!data.held,
+    kind: data.kind ?? "msg",
+    title: data.title ?? "",
+    url: data.url ?? "",
+    replyCount: data.replyCount ?? 0,
+    lastReplyAt: data.lastReplyAt ?? null,
   };
 }
 
-export function watchMessages(c: ConvRef, max: number, cb: (messages: Message[], hasMore: boolean) => void, onError?: (e: Error) => void) {
-  const q = query(messagesCol(c), orderBy("createdAt", "desc"), limit(max + 1));
-  return onSnapshot(
+export interface WatchOptions {
+  /**
+   * Only my own messages: used in a DM while my friend request is pending,
+   * where the rules only let me read what I wrote.
+   */
+  onlyAuthor?: string;
+}
+
+export function watchMessages(c: ConvRef, max: number, cb: (messages: Message[], hasMore: boolean) => void, onError?: (e: Error) => void, opts: WatchOptions = {}) {
+  // Filtering by author needs no composite index when we sort on the client.
+  const q = opts.onlyAuthor
+    ? query(messagesCol(c), where("authorId", "==", opts.onlyAuthor), limit(max + 1))
+    : query(messagesCol(c), orderBy("createdAt", "desc"), limit(max + 1));
+  return resilientSnapshot(
     q,
-    { includeMetadataChanges: true },
     (snap) => {
       const docs = snap.docs.map(toMessage);
+      if (opts.onlyAuthor) docs.sort((a, b) => (b.createdAt?.toMillis() ?? Infinity) - (a.createdAt?.toMillis() ?? Infinity));
       cb(docs.slice(0, max).reverse(), docs.length > max);
     },
-    (e) => onError?.(e),
+    (e, retry) => !retry && onError?.(e),
+    { includeMetadataChanges: true },
   );
 }
 
@@ -179,11 +197,11 @@ export function checkRate(rate: RateState | null, serverLimit: number | null) {
 }
 
 export function watchRate(serverId: string, uid: string, cb: (r: RateState | null) => void) {
-  return onSnapshot(doc(db, "servers", serverId, "rate", uid), (s) => {
+  return resilientSnapshot(doc(db, "servers", serverId, "rate", uid), (s) => {
     if (!s.exists()) return cb(null);
-    const d = s.data({ serverTimestamps: "estimate" });
+    const d = s.data({ serverTimestamps: "estimate" }) ?? {};
     cb({ windowStart: d.windowStart ?? null, count: d.count ?? 0 });
-  }, () => cb(null));
+  }, (_, retry) => !retry && cb(null));
 }
 
 /* ---------------- Sending & editing ---------------- */
@@ -194,15 +212,27 @@ export interface SendOptions {
   attachments?: Attachment[];
   /** Required for server channels: the current rate state and server limit. */
   rate?: { state: RateState | null; limit: number };
+  /** DM sent while my friend request is pending. */
+  held?: boolean;
+  /** Announcement and feedback channels send structured posts. */
+  kind?: "post" | "feedback";
+  title?: string;
+  url?: string;
+  /** Send as a reply in the thread under this feedback post. */
+  threadOf?: string;
 }
 
+const MAX_TITLE = 120;
+const MAX_URL = 500;
+
 export async function sendMessage(c: ConvRef, uid: string, text: string, opts: SendOptions = {}) {
-  const ref = opts.id ? doc(messagesCol(c), opts.id) : doc(messagesCol(c));
+  const col = opts.threadOf ? collection(messagesCol(c), opts.threadOf, "replies") : messagesCol(c);
+  const ref = opts.id ? doc(col, opts.id) : doc(col);
   checkRate(opts.rate?.state ?? null, opts.rate?.limit ?? null);
 
   const build = (freshWindow: boolean) => {
     const batch = writeBatch(db);
-    batch.set(ref, {
+    const body: Record<string, unknown> = {
       authorId: uid,
       text: text.slice(0, MAX_MESSAGE_LENGTH),
       createdAt: serverTimestamp(),
@@ -210,11 +240,22 @@ export async function sendMessage(c: ConvRef, uid: string, text: string, opts: S
       replyTo: opts.replyTo ?? null,
       reactions: {},
       attachments: opts.attachments ?? [],
-    });
-    batch.update(convDoc(c), { lastMessageAt: serverTimestamp() });
+    };
+    if (opts.held) body.held = true;
+    if (opts.kind && !opts.threadOf) {
+      body.kind = opts.kind;
+      body.title = (opts.title ?? "").trim().slice(0, MAX_TITLE);
+      if (opts.url?.trim()) body.url = opts.url.trim().slice(0, MAX_URL);
+    }
+    batch.set(ref, body);
+    if (opts.threadOf) {
+      batch.update(doc(messagesCol(c), opts.threadOf), { replyCount: increment(1), lastReplyAt: serverTimestamp() });
+    } else {
+      batch.update(convDoc(c), { lastMessageAt: serverTimestamp() });
+    }
     if (c.kind === "channel") {
       const rateRef = doc(db, "servers", c.serverId, "rate", uid);
-      const lastMessage = `${c.id}/${ref.id}`;
+      const lastMessage = opts.threadOf ? `${c.id}/${opts.threadOf}/${ref.id}` : `${c.id}/${ref.id}`;
       if (freshWindow) batch.set(rateRef, { windowStart: serverTimestamp(), count: 1, last: serverTimestamp(), lastMessage });
       else batch.set(rateRef, { count: increment(1), last: serverTimestamp(), lastMessage }, { merge: true });
     }
@@ -247,22 +288,41 @@ export async function sendMessage(c: ConvRef, uid: string, text: string, opts: S
   return ref.id;
 }
 
-export function editMessage(c: ConvRef, id: string, text: string) {
-  return updateDoc(doc(messagesCol(c), id), { text: text.slice(0, MAX_MESSAGE_LENGTH), editedAt: serverTimestamp() });
+/** Where a message lives: top level, or in a feedback thread. */
+export const messageRef = (c: ConvRef, id: string, threadOf?: string) =>
+  threadOf ? doc(messagesCol(c), threadOf, "replies", id) : doc(messagesCol(c), id);
+
+export function editMessage(c: ConvRef, id: string, text: string, extra: { title?: string; url?: string; threadOf?: string } = {}) {
+  const patch: Record<string, unknown> = { text: text.slice(0, MAX_MESSAGE_LENGTH), editedAt: serverTimestamp() };
+  if (extra.title !== undefined) patch.title = extra.title.trim().slice(0, MAX_TITLE);
+  if (extra.url !== undefined) patch.url = extra.url.trim().slice(0, MAX_URL);
+  return updateDoc(messageRef(c, id, extra.threadOf), patch);
 }
 
-export async function deleteMessage(c: ConvRef, message: Message) {
+export async function deleteMessage(c: ConvRef, message: Message, threadOf?: string) {
+  const batch = writeBatch(db);
+  if (!threadOf) {
+    for (const a of message.attachments ?? []) {
+      if (a.inline) batch.delete(doc(messagesCol(c), message.id, "files", a.id));
+    }
+  }
+  batch.delete(messageRef(c, message.id, threadOf));
+  await batch.commit();
+}
+
+/** Moderators with "Delete images" strip attachments but keep the text. */
+export async function removeAttachments(c: ConvRef, message: Message) {
   const batch = writeBatch(db);
   for (const a of message.attachments ?? []) {
     if (a.inline) batch.delete(doc(messagesCol(c), message.id, "files", a.id));
   }
-  batch.delete(doc(messagesCol(c), message.id));
+  batch.update(doc(messagesCol(c), message.id), { attachments: [] });
   await batch.commit();
 }
 
-export function toggleReaction(c: ConvRef, message: Message, uid: string, emoji: string) {
+export function toggleReaction(c: ConvRef, message: Message, uid: string, emoji: string, threadOf?: string) {
   const mine = message.reactions?.[uid] ?? [];
-  const ref = doc(messagesCol(c), message.id);
+  const ref = messageRef(c, message.id, threadOf);
   if (mine.includes(emoji)) {
     return mine.length === 1
       ? updateDoc(ref, { [`reactions.${uid}`]: deleteField() })
@@ -305,9 +365,37 @@ export function clearTyping(c: ConvRef, uid: string) {
   return deleteDoc(doc(typingCol(c), uid)).catch(() => {});
 }
 export function watchTyping(c: ConvRef, cb: (entries: TypingEntry[]) => void) {
-  return onSnapshot(typingCol(c), (snap) => {
+  return resilientSnapshot(typingCol(c), (snap) => {
     cb(snap.docs.map((d) => ({ uid: d.id, ...(d.data({ serverTimestamps: "estimate" }) as Omit<TypingEntry, "uid">) })));
-  }, () => cb([]));
+  }, (_, retry) => !retry && cb([]), { retries: 3 });
+}
+
+/* ---------------- Feedback threads ---------------- */
+
+export function watchReplies(c: ConvRef, postId: string, max: number, cb: (replies: Message[], hasMore: boolean) => void) {
+  const q = query(collection(messagesCol(c), postId, "replies"), orderBy("createdAt", "desc"), limit(max + 1));
+  return resilientSnapshot(q, (snap) => {
+    const docs = snap.docs.map(toMessage);
+    cb(docs.slice(0, max).reverse(), docs.length > max);
+  }, (_, retry) => !retry && cb([], false), { includeMetadataChanges: true });
+}
+
+/* ---------------- First open (for "history since first open") ---------------- */
+
+export function watchOpened(uid: string, cb: (opened: Map<string, Timestamp>) => void) {
+  return resilientSnapshot(collection(db, "users", uid, "opened"), (snap) => {
+    const m = new Map<string, Timestamp>();
+    snap.forEach((d) => {
+      const at = d.data({ serverTimestamps: "estimate" }).at as Timestamp | null;
+      if (at) m.set(d.id, at);
+    });
+    cb(m);
+  });
+}
+
+/** Records the first time I opened a conversation. Create-only, so it never moves. */
+export function markOpened(uid: string, c: ConvRef) {
+  return setDoc(doc(db, "users", uid, "opened", convKey(c)), { at: serverTimestamp() }).catch(() => {});
 }
 
 /* ---------------- Read state & unread counts ---------------- */
@@ -317,7 +405,7 @@ export function markRead(uid: string, c: ConvRef) {
 }
 
 export function watchReads(uid: string, cb: (reads: Map<string, Timestamp>) => void) {
-  return onSnapshot(collection(db, "users", uid, "reads"), (snap) => {
+  return resilientSnapshot(collection(db, "users", uid, "reads"), (snap) => {
     const map = new Map<string, Timestamp>();
     snap.forEach((d) => {
       const at = d.data({ serverTimestamps: "estimate" }).at as Timestamp | null;
@@ -331,10 +419,11 @@ export const UNREAD_CAP = 50;
 
 export function watchUnread(c: ConvRef, since: Timestamp, cb: (newMessages: Message[]) => void) {
   const q = query(messagesCol(c), where("createdAt", ">", since), orderBy("createdAt", "asc"), limit(UNREAD_CAP));
-  return onSnapshot(q, (snap) => cb(snap.docs.map(toMessage)), () => cb([]));
+  return resilientSnapshot(q, (snap) => cb(snap.docs.map(toMessage)), (_, retry) => !retry && cb([]), { retries: 3 });
 }
 
 export function previewText(m: Message) {
+  if (m.title) return m.title.length > 140 ? `${m.title.slice(0, 140)}…` : m.title;
   const t = m.text.replace(/<:([a-z0-9_]+):[A-Za-z0-9]+>/g, ":$1:");
   if (t) return t.length > 140 ? `${t.slice(0, 140)}…` : t;
   return m.attachments?.length ? "Sent an attachment" : "New message";

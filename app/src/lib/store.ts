@@ -91,7 +91,8 @@ export function useLiveDocs<T>(paths: string[], map: (id: string, d: DocumentDat
         sig += e?.loaded ? `#${p}:${e.value === null ? "0" : "1"}` : `#${p}:?`;
       }
       const values = paths.map((p) => entries.get(p)?.value);
-      const changed = sig !== snapshotRef.sig || values.some((v, i) => snapshotRef.last.get(paths[i].split("/").pop()!) !== v);
+      // Missing docs are null in the cache but absent from the map: compare them as "no value".
+      const changed = sig !== snapshotRef.sig || values.some((v, i) => snapshotRef.last.get(paths[i].split("/").pop()!) !== (v || undefined));
       if (changed) {
         const next = new Map<string, T>();
         paths.forEach((p, i) => {
@@ -137,14 +138,52 @@ const toPresence = (_: string, d: DocumentData | undefined) => (d ?? { state: "o
 
 export const useUser = (uid: string | null | undefined) => useLiveDoc<UserProfile>(uid ? `users/${uid}` : null, toProfile);
 export const useUsers = (uids: string[]) => useLiveDocs<UserProfile>(uids.map((u) => `users/${u}`), toProfile);
-export const usePresence = (uid: string | null | undefined) => useLiveDoc<Presence>(uid ? `presence/${uid}` : null, toPresence);
-export const usePresences = (uids: string[]) => useLiveDocs<Presence>(uids.map((u) => `presence/${u}`), toPresence);
+/* A shared clock so presence dots turn gray on their own when heartbeats stop. */
+let clockNow = Date.now();
+const clockSubs = new Set<() => void>();
+let clockTimer: number | null = null;
+function subscribeClock(cb: () => void) {
+  clockSubs.add(cb);
+  if (clockTimer === null) {
+    clockTimer = window.setInterval(() => {
+      clockNow = Date.now();
+      clockSubs.forEach((f) => f());
+    }, 10_000);
+  }
+  return () => {
+    clockSubs.delete(cb);
+    if (!clockSubs.size && clockTimer !== null) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  };
+}
+/** Re-renders the caller every 10 seconds. */
+export const useClock = () => useSyncExternalStore(subscribeClock, () => clockNow);
 
-/** Presence is heartbeat-based: anything older than 2.5 minutes is offline. */
+export const usePresence = (uid: string | null | undefined) => {
+  useClock();
+  return useLiveDoc<Presence>(uid ? `presence/${uid}` : null, toPresence);
+};
+export const usePresences = (uids: string[]) => {
+  useClock();
+  return useLiveDocs<Presence>(uids.map((u) => `presence/${u}`), toPresence);
+};
+
+/** Clients heartbeat every 30 s; after this long without one the user counts as offline. */
+export const PRESENCE_STALE_MS = 80_000;
+
+/**
+ * Presence is heartbeat-based: a manual Online/Inactive choice only shows
+ * while the app is actually connected and heartbeating. Closed, crashed,
+ * asleep or offline means gray.
+ */
 export function effectivePresence(p: Presence | null | undefined): Presence["state"] {
   if (!p || p.state === "offline" || !p.lastActive) return "offline";
-  return Date.now() - p.lastActive.toMillis() > 150_000 ? "offline" : p.state;
+  return Date.now() - p.lastActive.toMillis() > PRESENCE_STALE_MS ? "offline" : p.state;
 }
+
+export const PRESENCE_LABEL: Record<Presence["state"], string> = { online: "Online", away: "Inactive", offline: "Offline" };
 
 /** How a profile should be shown to others (deleted / banned accounts are masked). */
 export function visibleName(p: UserProfile | null | undefined) {

@@ -1,13 +1,20 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { otherMember } from "../lib/chat";
-import { canManage, loadServerBanner } from "../lib/servers";
+import { canPostIn, loadServerBanner, memberCan } from "../lib/servers";
 import { effectivePresence, usePresences, useUsers, visibleName } from "../lib/store";
 import { bannerCss } from "../lib/style";
-import type { Channel, ConvRef, DirectMessage, GroupChat, PresenceState, Server, ServerRole, UserProfile } from "../lib/types";
+import type { Channel, ConvRef, DirectMessage, GroupChat, PresenceState, Server, ServerMember, UserProfile } from "../lib/types";
 import { convKey } from "../lib/types";
 import { Avatar, StyledName } from "./Avatar";
-import { ChevronIcon, GearIcon, HomeIcon, LinkIcon, LogoutIcon, PlusIcon, ShieldIcon, UsersIcon } from "./Icons";
+import { ChatBubbleIcon, ChevronIcon, GearIcon, HomeIcon, LinkIcon, LockIcon, LogoutIcon, MegaphoneIcon, PlusIcon, ShieldIcon, UserPlusIcon, UsersIcon } from "./Icons";
+
+/** The icon in front of a channel name. */
+export function ChannelGlyph({ type, size = 16 }: { type: Channel["type"]; size?: number }) {
+  if (type === "announcement") return <MegaphoneIcon width={size} height={size} />;
+  if (type === "feedback") return <ChatBubbleIcon width={size} height={size} />;
+  return <span className="hash-glyph">#</span>;
+}
 import { ServerIcon } from "./Modals";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
@@ -96,15 +103,62 @@ function RailItem({ active, label, unread = 0, onClick, children }: { active: bo
 
 /* ---------------- Me card ---------------- */
 
-export function MeCard({ me, presence, onOpenProfile, onSettings }: { me: UserProfile; presence: PresenceState; onOpenProfile: () => void; onSettings: () => void }) {
+const PRESENCE_MODES: { id: "auto" | "online" | "away"; label: string; desc: string; dot: PresenceState }[] = [
+  { id: "auto", label: "Automatic", desc: "Online while you're active, Inactive when idle", dot: "online" },
+  { id: "online", label: "Online", desc: "Stay green while Chatify is open", dot: "online" },
+  { id: "away", label: "Inactive", desc: "Show as yellow while Chatify is open", dot: "away" },
+];
+
+export function MeCard({
+  me,
+  presence,
+  mode,
+  onMode,
+  onOpenProfile,
+  onSettings,
+}: {
+  me: UserProfile;
+  presence: PresenceState;
+  mode: "auto" | "online" | "away";
+  onMode: (m: "auto" | "online" | "away") => void;
+  onOpenProfile: () => void;
+  onSettings: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false);
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
   return (
-    <div className="me-card">
+    <div className="me-card" ref={ref}>
+      <AnimatePresence>
+        {open && (
+          <motion.div className="popover menu presence-menu" initial={{ opacity: 0, y: 6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 4 }} transition={{ duration: 0.2, ease: EASE }}>
+            {PRESENCE_MODES.map((p) => (
+              <button key={p.id} className={mode === p.id ? "on" : ""} onClick={() => (onMode(p.id), setOpen(false))}>
+                <span className={`dot ${p.dot}`} />
+                <span className="pm-text">
+                  <b>{p.label}</b>
+                  <span className="dim small">{p.desc}</span>
+                </span>
+              </button>
+            ))}
+            <div className="pm-foot dim small">You always show as Offline when Chatify is closed or disconnected.</div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <button className="me-who" onClick={onOpenProfile} title="View your profile">
         <Avatar user={me} size={34} presence={presence} />
         <div className="who">
           <StyledName user={me} className="name" />
           <div className="status">{me.statusText || `@${me.username}`}</div>
         </div>
+      </button>
+      <button className={`icon-btn presence-btn ${presence}`} title="Set your status" onClick={() => setOpen((v) => !v)}>
+        <span className={`dot ${presence}`} />
       </button>
       <button className="icon-btn" title="Settings" onClick={onSettings}>
         <GearIcon />
@@ -125,6 +179,10 @@ export function HomeSidebar({
   onNew,
   onNewGroup,
   footer,
+  friendsActive,
+  onFriends,
+  incomingCount,
+  pendingDms,
 }: {
   me: UserProfile;
   dms: DirectMessage[];
@@ -135,6 +193,12 @@ export function HomeSidebar({
   onNew: () => void;
   onNewGroup: () => void;
   footer: ReactNode;
+  friendsActive: boolean;
+  onFriends: () => void;
+  /** Friend requests waiting for me. */
+  incomingCount: number;
+  /** DMs where my friend request is still pending. */
+  pendingDms: Set<string>;
 }) {
   const partnerIds = dms.map((d) => otherMember(d.id, me.uid));
   const partners = useUsers(partnerIds);
@@ -144,7 +208,7 @@ export function HomeSidebar({
   const isActive = (c: ConvRef) => !!active && convKey(active) === convKey(c);
 
   return (
-    <aside className="sidebar glass specular">
+    <aside className="sidebar">
       <div className="sb-head home">
         <div className="sb-title">Home</div>
         <button className="icon-btn" title="New message or group" onClick={onNew}>
@@ -153,6 +217,13 @@ export function HomeSidebar({
       </div>
       <div className="scroll">
         <LayoutGroup id="nav">
+          <motion.button className={`nav-item ${friendsActive ? "active" : ""}`} onClick={onFriends} whileTap={{ scale: 0.98 }}>
+            <span className="nav-hover" />
+            {friendsActive && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
+            <UserPlusIcon width={18} height={18} />
+            <span className="label">Friends</span>
+            <Badge n={incomingCount} />
+          </motion.button>
           <div className="section-head">Direct messages</div>
           <motion.div initial="hidden" animate="show" variants={{ show: { transition: { staggerChildren: 0.035 } } }}>
             {dms.length === 0 && (
@@ -176,7 +247,11 @@ export function HomeSidebar({
                   <Avatar user={other} uid={otherUid} size={30} presence={effectivePresence(presence.get(otherUid))} />
                   <span className="label">
                     <StyledName user={other} />
-                    {other?.statusText && other.status !== "deleting" && <span className="sub-label">{other.statusText}</span>}
+                    {pendingDms.has(d.id) ? (
+                      <span className="sub-label held-text">Friend request pending</span>
+                    ) : (
+                      other?.statusText && other.status !== "deleting" && <span className="sub-label">{other.statusText}</span>
+                    )}
                   </span>
                   {!on && <Badge n={n} />}
                 </motion.button>
@@ -245,7 +320,7 @@ export function GroupAvatar({ group, me, users, size }: { group: GroupChat; me: 
 
 export function ServerSidebar({
   server,
-  role,
+  member,
   channels,
   unread,
   active,
@@ -254,10 +329,11 @@ export function ServerSidebar({
   onSettings,
   onInvite,
   onLeave,
+  onPrefs,
   footer,
 }: {
   server: Server;
-  role: ServerRole | null;
+  member: ServerMember | null;
   channels: Channel[];
   unread: Map<string, number>;
   active: ConvRef | null;
@@ -266,12 +342,16 @@ export function ServerSidebar({
   onSettings: () => void;
   onInvite: () => void;
   onLeave: () => void;
+  onPrefs: () => void;
   footer: ReactNode;
 }) {
   const [menu, setMenu] = useState(false);
   const [bannerImg, setBannerImg] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const admin = canManage(role);
+  const admin = memberCan(member, "manageServer") || memberCan(member, "manageRoles");
+  const channelAdmin = memberCan(member, "manageChannels");
+  const staff = admin || memberCan(member, "manageInvites") || memberCan(member, "kickMembers") || memberCan(member, "banMembers") || memberCan(member, "manageEmojis");
+  const isOwner = !!member && member.rank >= 100;
 
   useEffect(() => {
     setBannerImg(null);
@@ -286,7 +366,7 @@ export function ServerSidebar({
   }, [menu]);
 
   return (
-    <aside className="sidebar glass specular">
+    <aside className="sidebar">
       <div className="sb-banner" style={bannerImg ? { backgroundImage: `url(${bannerImg})` } : bannerCss(server.banner)} ref={menuRef}>
         <button className="sb-server-btn" onClick={() => setMenu((v) => !v)}>
           <span className="nm">{server.name}</span>
@@ -307,22 +387,25 @@ export function ServerSidebar({
               <button onClick={() => (setMenu(false), onInvite())}>
                 <LinkIcon /> Invite people
               </button>
-              {admin && (
+              {(admin || channelAdmin) && (
                 <button onClick={() => (setMenu(false), onSettings())}>
                   <GearIcon /> Server settings
                 </button>
               )}
-              {admin && (
+              {channelAdmin && (
                 <button onClick={() => (setMenu(false), onNewChannel())}>
                   <PlusIcon /> Create channel
                 </button>
               )}
-              {!admin && role === "moderator" && (
+              {!admin && !channelAdmin && staff && (
                 <button onClick={() => (setMenu(false), onSettings())}>
                   <UsersIcon /> Members & invites
                 </button>
               )}
-              {role !== "owner" && (
+              <button onClick={() => (setMenu(false), onPrefs())}>
+                <ShieldIcon /> My server preferences
+              </button>
+              {!isOwner && (
                 <>
                   <div className="sep" />
                   <button className="danger" onClick={() => (setMenu(false), onLeave())}>
@@ -338,8 +421,8 @@ export function ServerSidebar({
       <div className="scroll">
         <LayoutGroup id="nav">
           <div className="section-head">
-            Text channels
-            {admin && (
+            Channels
+            {channelAdmin && (
               <button className="icon-btn" title="Create channel" onClick={onNewChannel}>
                 <PlusIcon />
               </button>
@@ -354,8 +437,11 @@ export function ServerSidebar({
                 <motion.button key={c.id} variants={item} className={`nav-item ${on ? "active" : ""} ${n && !on ? "unread" : ""}`} onClick={() => onSelect(ref)} whileTap={{ scale: 0.98 }}>
                   <span className="nav-hover" />
                   {on && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: "spring", stiffness: 520, damping: 40 }} />}
-                  <span className="hash">#</span>
-                  <span className="label">{c.name}</span>
+                  <span className={`hash type-${c.type}`}>
+                    <ChannelGlyph type={c.type} />
+                  </span>
+                  <span className="label">{c.name || c.id}</span>
+                  {!canPostIn(member, c) && <LockIcon className="ch-lock" width={13} height={13} aria-label="Read-only for you" />}
                   {!on && <Badge n={n} />}
                 </motion.button>
               );

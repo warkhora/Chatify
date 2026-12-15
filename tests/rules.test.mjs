@@ -1,4 +1,4 @@
-// Firestore security rules tests for Chatify v2.
+// Firestore security rules tests for Chatify v2.1.
 // Run from /tests:  npm test   (starts the Firestore emulator automatically)
 import { readFileSync } from "node:fs";
 import { test, before, after, beforeEach, describe } from "node:test";
@@ -59,6 +59,32 @@ function message(uid, text = "hi") {
   return { authorId: uid, text, createdAt: ts(), editedAt: null, replyTo: null, reactions: {}, attachments: [] };
 }
 
+const ALL_PERMS = ["manageServer", "manageChannels", "manageRoles", "manageInvites", "kickMembers", "banMembers", "deleteMessages", "editMessages", "deleteImages", "manageEmojis"];
+const joinDoc = (inviteCode, extra = {}) => ({ role: "member", roleId: "member", rank: 1, perms: [], tags: [], joinedAt: ts(), inviteCode, ...extra });
+
+async function joinServer(uid, sid, code) {
+  const db = ctx(uid);
+  const b = writeBatch(db);
+  b.set(doc(db, "servers", sid, "members", uid), joinDoc(code));
+  b.set(doc(db, "users", uid, "servers", sid), { joinedAt: ts() });
+  return b.commit();
+}
+
+async function makeInvite(db, uid, sid, code = "Abc123XY") {
+  const b = writeBatch(db);
+  b.set(doc(db, "invites", code), { serverId: sid, createdBy: uid, createdAt: ts(), expiresAt: null });
+  b.set(doc(db, "servers", sid, "invites", code), { code, createdBy: uid, createdAt: ts(), expiresAt: null });
+  return b.commit();
+}
+
+async function befriend(a, b) {
+  const id = [a, b].sort().join("_");
+  const members = [a, b].sort();
+  await setDoc(doc(ctx(a), "friendships", id), { members, requester: a, status: "pending", createdAt: ts(), updatedAt: ts() });
+  await updateDoc(doc(ctx(b), "friendships", id), { status: "accepted", updatedAt: ts() });
+  return id;
+}
+
 async function createServer(db, uid, sid, { rateLimit = 96 } = {}) {
   const b = writeBatch(db);
   b.set(doc(db, "servers", sid), {
@@ -66,9 +92,10 @@ async function createServer(db, uid, sid, { rateLimit = 96 } = {}) {
     banner: { type: "gradient", colors: ["#7c5cff"], angle: 90, version: 0 },
     ownerId: uid, rateLimit, nameTag: null, suspended: false, createdAt: ts(), updatedAt: ts(),
   });
-  b.set(doc(db, "servers", sid, "members", uid), { role: "owner", joinedAt: ts(), inviteCode: null });
+  b.set(doc(db, "servers", sid, "members", uid), { role: "owner", roleId: "owner", rank: 100, perms: ALL_PERMS, tags: [], joinedAt: ts(), inviteCode: null });
+  b.set(doc(db, "servers", sid, "roles", "member"), { name: "Member", color: "#9aa0b4", rank: 1, perms: [], icon: null, createdAt: ts() });
   b.set(doc(db, "users", uid, "servers", sid), { joinedAt: ts() });
-  b.set(doc(db, "servers", sid, "channels", "general"), { name: "general", description: "", position: 0, createdAt: ts(), lastMessageAt: ts() });
+  b.set(doc(db, "servers", sid, "channels", "general"), { name: "general", description: "", position: 0, type: "text", postRoles: [], readPublic: true, history: "full", createdAt: ts(), lastMessageAt: ts() });
   return b.commit();
 }
 
@@ -199,6 +226,8 @@ describe("private conversations (members only, no admin access)", () => {
     await assertSucceeds(setDoc(doc(ownerDb(), "admins", "owner"), { role: "super", email: OWNER_EMAIL, protected: true, addedBy: "owner", addedAt: ts() }));
     const dmId = "alice_bob";
     const a = ctx("alice");
+    await assertFails(setDoc(doc(a, "dms", dmId), { members: ["alice", "bob"], createdAt: ts(), lastMessageAt: ts() }));
+    await befriend("alice", "bob");
     await assertSucceeds(setDoc(doc(a, "dms", dmId), { members: ["alice", "bob"], createdAt: ts(), lastMessageAt: ts() }));
     await assertSucceeds(setDoc(doc(a, "dms", dmId, "messages", "m1"), message("alice")));
     await assertSucceeds(getDoc(doc(ctx("bob"), "dms", dmId, "messages", "m1")));
@@ -243,22 +272,24 @@ describe("servers & anti-spam", () => {
     // Bob joins with the invite; carol tries without one.
     const bob = ctx("bob");
     const jb = writeBatch(bob);
-    jb.set(doc(bob, "servers", "s1", "members", "bob"), { role: "member", joinedAt: ts(), inviteCode: "Abc123XY" });
+    jb.set(doc(bob, "servers", "s1", "members", "bob"), joinDoc("Abc123XY"));
     jb.set(doc(bob, "users", "bob", "servers", "s1"), { joinedAt: ts() });
     await assertSucceeds(jb.commit());
-    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), { role: "member", joinedAt: ts(), inviteCode: "nope1234" }));
-    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), { role: "admin", joinedAt: ts(), inviteCode: "Abc123XY" }));
+    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), joinDoc("nope1234")));
+    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), joinDoc("Abc123XY", { rank: 50 })));
+    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), joinDoc("Abc123XY", { perms: ["banMembers"] })));
     // Outsiders can't read channels; members can't promote themselves.
     await assertFails(getDocs(collection(ctx("carol"), "servers", "s1", "channels")));
     await assertSucceeds(getDocs(collection(bob, "servers", "s1", "channels")));
     await assertFails(updateDoc(doc(bob, "servers", "s1", "members", "bob"), { role: "admin" }));
+    await assertFails(updateDoc(doc(bob, "servers", "s1", "members", "bob"), { rank: 99, perms: ALL_PERMS }));
     // Rate-limit setting must stay in 10–256.
     await assertFails(updateDoc(doc(a, "servers", "s1"), { rateLimit: 5, updatedAt: ts() }));
     await assertFails(updateDoc(doc(a, "servers", "s1"), { rateLimit: 300, updatedAt: ts() }));
     await assertSucceeds(updateDoc(doc(a, "servers", "s1"), { rateLimit: 10, updatedAt: ts() }));
     // Banned users can't rejoin.
     await assertSucceeds(setDoc(doc(a, "servers", "s1", "bans", "carol"), { by: "alice", at: ts() }));
-    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), { role: "member", joinedAt: ts(), inviteCode: "Abc123XY" }));
+    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "members", "carol"), joinDoc("Abc123XY")));
   });
 
   test("messages need a rate tick, and the server limit is enforced in the database", async () => {
@@ -319,6 +350,7 @@ describe("reactions", () => {
   test("users can only change their own reaction entry", async () => {
     await seedUsers(["alice", "alice"], ["bob", "bob"]);
     const a = ctx("alice");
+    await befriend("alice", "bob");
     await setDoc(doc(a, "dms", "alice_bob"), { members: ["alice", "bob"], createdAt: ts(), lastMessageAt: ts() });
     await setDoc(doc(a, "dms", "alice_bob", "messages", "m1"), message("alice"));
     await assertSucceeds(updateDoc(doc(ctx("bob"), "dms", "alice_bob", "messages", "m1"), { "reactions.bob": arrayUnion("🔥") }));
@@ -385,11 +417,13 @@ describe("v2 app flows", () => {
     for (const uid of ["bob", "mod"]) {
       const db = ctx(uid);
       const jb = writeBatch(db);
-      jb.set(doc(db, "servers", "s1", "members", uid), { role: "member", joinedAt: ts(), inviteCode: "Abc123XY" });
+      jb.set(doc(db, "servers", "s1", "members", uid), joinDoc("Abc123XY"));
       jb.set(doc(db, "users", uid, "servers", "s1"), { joinedAt: ts() });
       await assertSucceeds(jb.commit());
     }
-    await assertSucceeds(updateDoc(doc(a, "servers", "s1", "members", "mod"), { role: "moderator" }));
+    const modPerms = ["deleteMessages", "manageInvites"];
+    await assertSucceeds(setDoc(doc(a, "servers", "s1", "roles", "mods"), { name: "Moderator", color: "#22d3ee", rank: 50, perms: modPerms, icon: null, createdAt: ts() }));
+    await assertSucceeds(updateDoc(doc(a, "servers", "s1", "members", "mod"), { roleId: "mods", rank: 50, perms: modPerms }));
     const m = ctx("mod");
     const mk = writeBatch(m);
     mk.delete(doc(m, "servers", "s1", "members", "bob"));
@@ -419,7 +453,7 @@ describe("v2 app flows", () => {
     await assertSucceeds(setDoc(doc(a, "invites", "Abc123XY"), { serverId: "s1", createdBy: "alice", createdAt: ts(), expiresAt: null }));
     const bob = ctx("bob");
     const jb = writeBatch(bob);
-    jb.set(doc(bob, "servers", "s1", "members", "bob"), { role: "member", joinedAt: ts(), inviteCode: "Abc123XY" });
+    jb.set(doc(bob, "servers", "s1", "members", "bob"), joinDoc("Abc123XY"));
     jb.set(doc(bob, "users", "bob", "servers", "s1"), { joinedAt: ts() });
     await assertSucceeds(jb.commit());
     await assertSucceeds(updateDoc(doc(bob, "users", "bob"), { equippedTag: { ...tag, serverId: "s1" }, updatedAt: ts() }));
@@ -450,5 +484,121 @@ describe("v2 app flows", () => {
     await seedUsers(["alice", "alice"]);
     await assertSucceeds(setDoc(doc(ownerDb(), "admins", "owner"), { role: "super", email: OWNER_EMAIL, protected: true, addedBy: "owner", addedAt: ts() }));
     await assertSucceeds(updateDoc(doc(ownerDb(), "users", "alice"), { avatarThumb: null, avatarPreset: "aurora", updatedAt: ts() }));
+  });
+});
+
+describe("v2.1: friends, held messages & blocking", () => {
+  test("friend requests: only the recipient accepts; DMs hold messages until then", async () => {
+    await seedUsers(["alice", "alice"], ["bob", "bob"], ["carol", "carol"]);
+    const id = "alice_bob";
+    const req = { members: ["alice", "bob"], requester: "alice", status: "pending", createdAt: ts(), updatedAt: ts() };
+    // Can't send a request on someone else's behalf or pre-accepted.
+    await assertFails(setDoc(doc(ctx("carol"), "friendships", id), { ...req, requester: "carol" }));
+    await assertFails(setDoc(doc(ctx("alice"), "friendships", id), { ...req, status: "accepted" }));
+    await assertSucceeds(setDoc(doc(ctx("alice"), "friendships", id), req));
+    // The requester can open the DM and queue held messages only.
+    const a = ctx("alice");
+    await assertSucceeds(setDoc(doc(a, "dms", id), { members: ["alice", "bob"], createdAt: ts(), lastMessageAt: ts() }));
+    await assertFails(setDoc(doc(a, "dms", id, "messages", "m0"), message("alice")));
+    await assertSucceeds(setDoc(doc(a, "dms", id, "messages", "m1"), { ...message("alice", "hey"), held: true }));
+    await assertSucceeds(getDocs(query(collection(a, "dms", id, "messages"), where("authorId", "==", "alice"))));
+    // The recipient can't read held messages or reply yet.
+    const b = ctx("bob");
+    await assertFails(getDoc(doc(b, "dms", id, "messages", "m1")));
+    await assertFails(setDoc(doc(b, "dms", id, "messages", "b1"), { ...message("bob"), held: true }));
+    // The requester can't accept their own request.
+    await assertFails(updateDoc(doc(a, "friendships", id), { status: "accepted", updatedAt: ts() }));
+    await assertSucceeds(updateDoc(doc(b, "friendships", id), { status: "accepted", updatedAt: ts() }));
+    // Accepted: held messages become readable; new ones must not be held.
+    await assertSucceeds(getDoc(doc(b, "dms", id, "messages", "m1")));
+    await assertSucceeds(getDocs(collection(b, "dms", id, "messages")));
+    await assertSucceeds(setDoc(doc(b, "dms", id, "messages", "b2"), message("bob", "hi!")));
+    await assertFails(setDoc(doc(a, "dms", id, "messages", "m2"), { ...message("alice"), held: true }));
+  });
+
+  test("blocking stops requests, DMs and messages in both directions", async () => {
+    await seedUsers(["alice", "alice"], ["bob", "bob"]);
+    const id = await befriend("alice", "bob");
+    await assertSucceeds(setDoc(doc(ctx("alice"), "dms", id), { members: ["alice", "bob"], createdAt: ts(), lastMessageAt: ts() }));
+    await assertSucceeds(setDoc(doc(ctx("bob"), "users", "bob", "blocked", "alice"), { at: ts() }));
+    await assertFails(setDoc(doc(ctx("alice"), "dms", id, "messages", "m1"), message("alice")));
+    await assertFails(setDoc(doc(ctx("bob"), "dms", id, "messages", "m2"), message("bob")));
+    await assertSucceeds(deleteDoc(doc(ctx("bob"), "friendships", id)));
+    await assertFails(setDoc(doc(ctx("alice"), "friendships", id), { members: ["alice", "bob"], requester: "alice", status: "pending", createdAt: ts(), updatedAt: ts() }));
+    // Users who turned off friend requests can't receive them.
+    await assertSucceeds(deleteDoc(doc(ctx("bob"), "users", "bob", "blocked", "alice")));
+    await assertSucceeds(updateDoc(doc(ctx("bob"), "users", "bob"), { dmPolicy: "nobody", updatedAt: ts() }));
+    await assertFails(setDoc(doc(ctx("alice"), "friendships", id), { members: ["alice", "bob"], requester: "alice", status: "pending", createdAt: ts(), updatedAt: ts() }));
+  });
+});
+
+describe("v2.1: roles, ranks & channel types", () => {
+  async function setup() {
+    await seedUsers(["alice", "alice"], ["bob", "bob"], ["carol", "carol"], ["dave", "dave"]);
+    const a = ctx("alice");
+    await assertSucceeds(createServer(a, "alice", "s1"));
+    await assertSucceeds(makeInvite(a, "alice", "s1"));
+    for (const u of ["bob", "carol", "dave"]) await assertSucceeds(joinServer(u, "s1", "Abc123XY"));
+    // bob = admin (rank 80, manages roles), carol = helper (rank 20)
+    const adminPerms = ["manageRoles", "kickMembers", "deleteMessages", "manageChannels"];
+    await assertSucceeds(setDoc(doc(a, "servers", "s1", "roles", "admin"), { name: "Admin", color: "#ff6b81", rank: 80, perms: adminPerms, icon: null, createdAt: ts() }));
+    await assertSucceeds(setDoc(doc(a, "servers", "s1", "roles", "helper"), { name: "Helper", color: "#3ee08f", rank: 20, perms: ["deleteMessages"], icon: null, createdAt: ts() }));
+    await assertSucceeds(updateDoc(doc(a, "servers", "s1", "members", "bob"), { roleId: "admin", rank: 80, perms: adminPerms }));
+    await assertSucceeds(updateDoc(doc(a, "servers", "s1", "members", "carol"), { roleId: "helper", rank: 20, perms: ["deleteMessages"] }));
+    return a;
+  }
+
+  test("roles can only be edited or assigned below your own rank", async () => {
+    await setup();
+    const b = ctx("bob");
+    // bob (80) can create a role below 80 but not at/above, nor grant perms he lacks.
+    await assertSucceeds(setDoc(doc(b, "servers", "s1", "roles", "vip"), { name: "VIP", color: "#f5b942", rank: 30, perms: ["deleteMessages"], icon: "⭐", createdAt: ts() }));
+    await assertFails(setDoc(doc(b, "servers", "s1", "roles", "boss"), { name: "Boss", color: "#f5b942", rank: 80, perms: [], icon: null, createdAt: ts() }));
+    await assertFails(setDoc(doc(b, "servers", "s1", "roles", "banner"), { name: "Banner", color: "#f5b942", rank: 10, perms: ["banMembers"], icon: null, createdAt: ts() }));
+    await assertFails(setDoc(doc(b, "servers", "s1", "roles", "owner"), { name: "Owner", color: "#f5b942", rank: 10, perms: [], icon: null, createdAt: ts() }));
+    // bob can't edit his own role (rank 80 is not below 80).
+    await assertFails(updateDoc(doc(b, "servers", "s1", "roles", "admin"), { name: "Admin+" }));
+    await assertSucceeds(updateDoc(doc(b, "servers", "s1", "roles", "helper"), { name: "Helpers" }));
+    // Built-in member/explorer ranks are fixed.
+    await assertFails(updateDoc(doc(b, "servers", "s1", "roles", "member"), { rank: 5 }));
+    // bob assigns helper/vip to dave (rank 1) — fine; can't touch the owner or himself.
+    await assertSucceeds(updateDoc(doc(b, "servers", "s1", "members", "dave"), { roleId: "vip", rank: 30, perms: ["deleteMessages"] }));
+    await assertFails(updateDoc(doc(b, "servers", "s1", "members", "dave"), { roleId: "vip", rank: 79, perms: ["deleteMessages"] }));
+    await assertFails(updateDoc(doc(b, "servers", "s1", "members", "alice"), { roleId: "member", rank: 1, perms: [] }));
+    await assertFails(updateDoc(doc(b, "servers", "s1", "members", "bob"), { roleId: "member", rank: 1, perms: [] }));
+    // carol (20) can't manage roles at all.
+    await assertFails(updateDoc(doc(ctx("carol"), "servers", "s1", "members", "dave"), { roleId: "member", rank: 1, perms: [] }));
+    // Kicking needs kickMembers and a lower rank; the owner can never be removed.
+    await assertFails(deleteDoc(doc(ctx("carol"), "servers", "s1", "members", "dave")));
+    await assertFails(deleteDoc(doc(b, "servers", "s1", "members", "alice")));
+    await assertSucceeds(deleteDoc(doc(b, "servers", "s1", "members", "carol")));
+    await assertFails(deleteDoc(doc(ctx("alice"), "servers", "s1", "members", "alice")));
+  });
+
+  test("post roles restrict who can post, and posts need a title", async () => {
+    const a = await setup();
+    // An announcement channel only helpers (and channel managers) can post in.
+    await assertSucceeds(setDoc(doc(ctx("bob"), "servers", "s1", "channels", "news"), { name: "news", description: "", position: 1, type: "announcement", postRoles: ["helper"], readPublic: true, history: "full", createdAt: ts(), lastMessageAt: ts() }));
+    await assertFails(setDoc(doc(ctx("carol"), "servers", "s1", "channels", "nope"), { name: "nope", description: "", position: 2, createdAt: ts(), lastMessageAt: ts() }));
+    const post = (uid, mid, extra = {}) => {
+      const db = ctx(uid);
+      const b = writeBatch(db);
+      b.set(doc(db, "servers", "s1", "channels", "news", "messages", mid), { ...message(uid, "body"), kind: "post", title: "Big news", replyCount: 0, ...extra });
+      b.set(doc(db, "servers", "s1", "rate", uid), { windowStart: ts(), count: 1, last: ts(), lastMessage: `news/${mid}` });
+      return b.commit();
+    };
+    await assertFails(post("dave", "d1"));
+    await assertFails(post("carol", "c0", { title: "" }));
+    await assertFails(post("carol", "c0", { kind: "msg" }));
+    await assertSucceeds(post("carol", "c1"));
+    // Readers who can't post can still read (readPublic), until it's turned off.
+    await assertSucceeds(getDocs(collection(ctx("dave"), "servers", "s1", "channels", "news", "messages")));
+    await assertSucceeds(updateDoc(doc(a, "servers", "s1", "channels", "news"), { readPublic: false }));
+    await assertFails(getDocs(collection(ctx("dave"), "servers", "s1", "channels", "news", "messages")));
+    // Onboarding picks (tags) can unlock posting: dave picks the helper option.
+    await assertSucceeds(setDoc(doc(a, "servers", "s1", "config", "onboarding"), { enabled: true, rolesEnabled: true, rolesTitle: "Pick", roleOptions: ["helper"], maxRoles: 1, notificationsEnabled: true, customizationsEnabled: true, updatedAt: ts() }));
+    await assertFails(updateDoc(doc(ctx("dave"), "servers", "s1", "members", "dave"), { tags: ["admin"] }));
+    await assertSucceeds(updateDoc(doc(ctx("dave"), "servers", "s1", "members", "dave"), { tags: ["helper"] }));
+    await assertSucceeds(post("dave", "d2"));
   });
 });

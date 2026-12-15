@@ -9,6 +9,9 @@ interface ThemeState extends ThemeSettings {
   setAngle: (angle: number) => void;
   setMode: (mode: BackdropMode) => void;
   setAll: (t: ThemeSettings) => void;
+  /** A server's theme shown while you're in it (never saved). Null restores yours. */
+  setOverride: (t: ThemeSettings | null) => void;
+  overridden: boolean;
 }
 
 const ThemeContext = createContext<ThemeState | null>(null);
@@ -36,7 +39,9 @@ function load(): ThemeSettings {
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<ThemeSettings>(load);
-  const inkDark = useMemo(() => prefersDarkText(state.stops, state.mode), [state.stops, state.mode]);
+  const [override, setOverride] = useState<ThemeSettings | null>(null);
+  const shown = override ?? state;
+  const inkDark = useMemo(() => prefersDarkText(shown.stops, shown.mode), [shown.stops, shown.mode]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -45,12 +50,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // Push everything into CSS custom properties; registered properties transition smoothly.
   useEffect(() => {
     const root = document.documentElement;
-    padStops(state.stops).forEach((c, i) => root.style.setProperty(`--g${i + 1}`, c));
-    root.style.setProperty("--theme-angle", `${state.angle}deg`);
-    root.style.setProperty("--theme-gradient", gradientCss(state.stops, state.angle));
-    root.dataset.mode = state.mode;
+    padStops(shown.stops).forEach((c, i) => root.style.setProperty(`--g${i + 1}`, c));
+    root.style.setProperty("--theme-angle", `${shown.angle}deg`);
+    root.style.setProperty("--theme-gradient", gradientCss(shown.stops, shown.angle));
+    root.dataset.mode = shown.mode;
     root.dataset.ink = inkDark ? "dark" : "light";
-  }, [state, inkDark]);
+  }, [shown, inkDark]);
 
   const applyPreset = useCallback((id: string) => {
     const t = THEMES.find((x) => x.id === id);
@@ -61,7 +66,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const setMode = useCallback((mode: BackdropMode) => setState((s) => ({ ...s, mode })), []);
   const setAll = useCallback((t: ThemeSettings) => setState(t), []);
 
-  const value = useMemo(() => ({ ...state, inkDark, applyPreset, setStops, setAngle, setMode, setAll }), [state, inkDark, applyPreset, setStops, setAngle, setMode, setAll]);
+  const value = useMemo(
+    () => ({ ...state, inkDark, applyPreset, setStops, setAngle, setMode, setAll, setOverride, overridden: !!override }),
+    [state, inkDark, applyPreset, setStops, setAngle, setMode, setAll, override],
+  );
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 

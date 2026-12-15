@@ -15,6 +15,15 @@ rules_version = '2';
 //  them) are readable and writable ONLY by their members. There is no
 //  admin, owner, or support exception anywhere in this file.
 //
+//  RANKS: every server member has a rank (100 = owner, 1 = member,
+//  0 = explorer) and a permission list, copied from their role and
+//  verified against the role on every change. You can only manage people
+//  ranked strictly below you, and only hand out roles up to your own rank.
+//
+//  FRIENDS-ONLY DMs: a DM needs a friendship. While the request is
+//  pending, the requester's messages are stored with held == true and
+//  stay unreadable for the recipient until they accept.
+//
 //  PROTECTED OWNER: joseffretland@gmail.com (verified email) is always a
 //  Super Admin. Their /admins record is immutable and undeletable, and
 //  their profile can never be banned.
@@ -25,13 +34,18 @@ rules_version = '2';
 //    users/{uid}/servers/{serverId}       { joinedAt }  public membership index
 //    users/{uid}/reads/{convKey}          { at }  private read positions
 //    users/{uid}/blocked/{otherUid}       { at }  private block list
+//    users/{uid}/opened/{convKey}         { at }  first time a channel was opened
+//    users/{uid}/serverPrefs/{sid}        { notify, useTag, useEmojis, useTheme, onboarded, updatedAt }
+//    friendships/{uidA_uidB}              { members, requester, status, createdAt, updatedAt }
 //    usersPrivate/{uid}                   { email, deletionScheduledAt, createdAt }
 //    userMedia/{uid}/items/{avatar|banner} { data, updatedAt }  compressed images
 //    presence/{uid}                       { state, lastActive }
 //    servers/{serverId}                   public server metadata
-//    servers/{sid}/members/{uid}          { role, joinedAt, inviteCode }
-//    servers/{sid}/channels/{cid}         { name, description, position, createdAt, lastMessageAt }
-//    servers/{sid}/channels/{cid}/messages/{mid}   (+ /files, and /typing on the channel)
+//    servers/{sid}/members/{uid}          { role, roleId, rank, perms, tags, joinedAt, inviteCode }
+//    servers/{sid}/roles/{rid}            { name, color, rank 0-99, perms, icon, createdAt }
+//    servers/{sid}/config/onboarding      server onboarding flow
+//    servers/{sid}/channels/{cid}         { name, description, position, type, postRoles, readPublic, history, ... }
+//    servers/{sid}/channels/{cid}/messages/{mid}   (+ /files, /replies, and /typing on the channel)
 //    servers/{sid}/rate/{uid}             { windowStart, count, last, lastMessage }  anti-spam
 //    servers/{sid}/invites/{code}         { code, createdBy, createdAt, expiresAt }
 //    servers/{sid}/bans/{uid}             { by, at }
@@ -39,7 +53,7 @@ rules_version = '2';
 //    invites/{code}                       { serverId, createdBy, createdAt, expiresAt }
 //    groupChats/{gid}                     { name, icon, members[2..10], ownerId, … }
 //    groupChats/{gid}/messages/{mid}      (+ /files, /typing)
-//    dms/{uidA_uidB}                      { members, createdAt, lastMessageAt }
+//    dms/{uidA_uidB}                      { members, createdAt, lastMessageAt }  friends only
 //    dms/{dmId}/messages/{mid}            (+ /files, /typing)
 //    customEmojis/{id}                    { name, ownerType, ownerId, createdBy, data, createdAt }
 //    supportTickets/{tid}                 ticket (+ /messages thread)
@@ -222,7 +236,7 @@ service cloud.firestore {
           && existsAfter(/databases/$(database)/documents/servers/$(sid)/members/$(uid));
         allow delete: if isSelf(uid)
           || (!existsAfter(/databases/$(database)/documents/servers/$(sid)/members/$(uid))
-              && isServerAdmin(sid));
+              && (can(sid, 'kickMembers') || can(sid, 'banMembers')));
       }
 
       match /reads/{convKey} {
@@ -238,6 +252,27 @@ service cloud.firestore {
         allow create: if isSelf(uid) && other != uid
           && request.resource.data.keys().hasOnly(['at'])
           && request.resource.data.at == request.time;
+      }
+
+      // First time a conversation was opened (for "history since first open").
+      match /opened/{convKey} {
+        allow read, delete: if isSelf(uid);
+        allow create: if isSelf(uid)
+          && convKey.matches('^(s|d|g)_[A-Za-z0-9_~-]{1,200}$')
+          && request.resource.data.keys().hasOnly(['at'])
+          && request.resource.data.at == request.time;
+      }
+
+      match /serverPrefs/{sid} {
+        allow read, delete: if isSelf(uid);
+        allow create, update: if isSelf(uid)
+          && request.resource.data.keys().hasOnly(['notify', 'useTag', 'useEmojis', 'useTheme', 'onboarded', 'updatedAt'])
+          && request.resource.data.notify in ['all', 'announcements', 'none']
+          && request.resource.data.useTag is bool
+          && request.resource.data.useEmojis is bool
+          && request.resource.data.useTheme is bool
+          && request.resource.data.onboarded is bool
+          && request.resource.data.updatedAt == request.time;
       }
     }
 
@@ -285,19 +320,68 @@ service cloud.firestore {
 
     // ── Servers ─────────────────────────────────────────────────────
     function memberPath(sid, uid) { return /databases/$(database)/documents/servers/$(sid)/members/$(uid); }
-    function isMember(sid) { return signedIn() && exists(memberPath(sid, request.auth.uid)); }
-    function roleOf(sid) { return get(memberPath(sid, request.auth.uid)).data.role; }
-    function isServerAdmin(sid) { return isMember(sid) && roleOf(sid) in ['owner', 'admin']; }
-    function isServerMod(sid) { return isMember(sid) && roleOf(sid) in ['owner', 'admin', 'moderator']; }
-    // Post-write role check (covers creating a server and its first channel in one batch).
-    function isServerAdminAfter(sid) {
-      return signedIn() && existsAfter(memberPath(sid, request.auth.uid))
-        && getAfter(memberPath(sid, request.auth.uid)).data.role in ['owner', 'admin'];
-    }
+    function rolePath(sid, rid) { return /databases/$(database)/documents/servers/$(sid)/roles/$(rid); }
+    function channelPath(sid, cid) { return /databases/$(database)/documents/servers/$(sid)/channels/$(cid); }
+    function configPath(sid) { return /databases/$(database)/documents/servers/$(sid)/config/onboarding; }
     function serverPath(sid) { return /databases/$(database)/documents/servers/$(sid); }
+    function isMember(sid) { return signedIn() && exists(memberPath(sid, request.auth.uid)); }
+
+    function allPerms() {
+      return ['manageServer', 'manageChannels', 'manageRoles', 'manageInvites', 'kickMembers', 'banMembers',
+              'deleteMessages', 'editMessages', 'deleteImages', 'manageEmojis'];
+    }
+    // v2 members carry only a role name; map it to a rank and permissions.
+    function legacyRank(r) { return r == 'owner' ? 100 : (r == 'admin' ? 80 : (r == 'moderator' ? 50 : 1)); }
+    function legacyPerms(r) {
+      return r in ['owner', 'admin'] ? allPerms()
+        : (r == 'moderator' ? ['manageInvites', 'deleteMessages', 'deleteImages'] : []);
+    }
+    function rankOf(m) { return m.get('rank', legacyRank(m.get('role', 'member'))); }
+    function permsOf(m) { return m.get('perms', legacyPerms(m.get('role', 'member'))); }
+    function memberOf(sid, uid) { return get(memberPath(sid, uid)).data; }
+    function myRank(sid) { return rankOf(memberOf(sid, request.auth.uid)); }
+    // Rank 100 (the owner) holds every permission.
+    function can(sid, p) {
+      return isMember(sid)
+        && (myRank(sid) >= 100 || p in permsOf(memberOf(sid, request.auth.uid)));
+    }
+    // I rank strictly above uid (or they aren't a member any more).
+    function outranks(sid, uid) { return !exists(memberPath(sid, uid)) || myRank(sid) > rankOf(memberOf(sid, uid)); }
+    // True only inside the batch that creates the server.
+    function creatingServer(sid) {
+      return signedIn() && !exists(serverPath(sid))
+        && getAfter(serverPath(sid)).data.ownerId == request.auth.uid;
+    }
+    function serverGone(sid) { return !existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me(); }
+
+    // Channel access
+    function chanType(ch) { return ch.get('type', 'text'); }
+    function kindFor(t) { return t == 'announcement' ? 'post' : (t == 'feedback' ? 'feedback' : 'msg'); }
+    function canPostIn(sid, ch) {
+      let m = memberOf(sid, request.auth.uid);
+      let roles = ch.get('postRoles', []);
+      return rankOf(m) >= 100 || 'manageChannels' in permsOf(m)
+        || (roles.size() == 0 && rankOf(m) >= 1)
+        || roles.hasAny([m.get('roleId', 'member')].concat(m.get('tags', [])));
+    }
+    function canView(sid, cid) {
+      let ch = get(channelPath(sid, cid)).data;
+      return isMember(sid) && (ch.get('readPublic', true) || canPostIn(sid, ch));
+    }
+    function validChannelOptions(d) {
+      return d.get('type', 'text') in ['text', 'announcement', 'feedback']
+        && d.get('postRoles', []) is list && d.get('postRoles', []).size() <= 20
+        && d.get('readPublic', true) is bool
+        && d.get('history', 'full') in ['full', 'since-open'];
+    }
+    function validTheme(t) {
+      return t == null || (t is map && t.keys().hasOnly(['colors', 'angle', 'mode'])
+        && validColors(t.colors, 4) && validAngle(t.angle) && t.mode in ['light', 'dark', 'pure']);
+    }
 
     function validServer(d) {
-      return d.keys().hasOnly(['name', 'description', 'icon', 'banner', 'ownerId', 'rateLimit', 'nameTag', 'suspended', 'createdAt', 'updatedAt'])
+      return d.keys().hasOnly(['name', 'description', 'icon', 'banner', 'ownerId', 'rateLimit', 'nameTag', 'theme', 'suspended', 'createdAt', 'updatedAt'])
+        && validTheme(d.get('theme', null))
         && d.keys().hasAll(['name', 'description', 'icon', 'banner', 'ownerId', 'rateLimit', 'nameTag', 'suspended', 'createdAt', 'updatedAt'])
         && isString(d.name, 2, 50)
         && isString(d.description, 0, 300)
@@ -321,9 +405,9 @@ service cloud.firestore {
         && getAfter(memberPath(sid, me())).data.role == 'owner';
 
       allow update: if
-        (isServerAdmin(sid)
+        (can(sid, 'manageServer')
           && validServer(request.resource.data)
-          && changedOnly(['name', 'description', 'icon', 'banner', 'rateLimit', 'nameTag', 'updatedAt']))
+          && changedOnly(['name', 'description', 'icon', 'banner', 'rateLimit', 'nameTag', 'theme', 'updatedAt']))
         || (isAdmin()
           && validServer(request.resource.data)
           && changedOnly(['name', 'description', 'icon', 'suspended', 'updatedAt']));
@@ -334,16 +418,22 @@ service cloud.firestore {
         allow read: if isMember(sid) || isAdmin();
 
         allow create: if isSelf(uid)
-          && request.resource.data.keys().hasOnly(['role', 'joinedAt', 'inviteCode'])
+          && request.resource.data.keys().hasOnly(['role', 'roleId', 'rank', 'perms', 'tags', 'joinedAt', 'inviteCode'])
           && request.resource.data.joinedAt == request.time
+          && request.resource.data.tags == []
           && (
-            // The creator becomes the owner while creating the server.
+            // The creator becomes the owner (rank 100) while creating the server.
             (request.resource.data.role == 'owner'
+              && request.resource.data.roleId == 'owner'
+              && request.resource.data.rank == 100
+              && request.resource.data.perms == allPerms()
               && request.resource.data.inviteCode == null
-              && !exists(serverPath(sid))
-              && getAfter(serverPath(sid)).data.ownerId == uid)
-            // Everyone else joins with a valid, unexpired invite.
+              && creatingServer(sid))
+            // Everyone else joins with a valid, unexpired invite, as a rank-1 member.
             || (request.resource.data.role == 'member'
+              && request.resource.data.roleId == 'member'
+              && request.resource.data.rank == 1
+              && request.resource.data.perms == (exists(rolePath(sid, 'member')) ? get(rolePath(sid, 'member')).data.perms : [])
               && isActive()
               && request.resource.data.inviteCode is string
               && exists(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode))
@@ -354,53 +444,162 @@ service cloud.firestore {
               && !exists(/databases/$(database)/documents/servers/$(sid)/bans/$(uid)))
           );
 
-        // Owners manage admins; admins manage moderators and members.
-        allow update: if isServerAdmin(sid)
-          && changedOnly(['role'])
-          && resource.data.role != 'owner'
-          && request.resource.data.role in ['admin', 'moderator', 'member']
-          && (roleOf(sid) == 'owner'
-              || (resource.data.role in ['moderator', 'member'] && request.resource.data.role in ['moderator', 'member']));
+        allow update: if
+          // Assign a role: only to someone ranked strictly below me, and only
+          // a role ranked at most my own. Rank and perms are copied from the role.
+          (!isSelf(uid) && can(sid, 'manageRoles')
+            && changedOnly(['role', 'roleId', 'rank', 'perms'])
+            && rankOf(resource.data) < myRank(sid)
+            && request.resource.data.role == 'member'
+            && request.resource.data.roleId != 'owner'
+            && exists(rolePath(sid, request.resource.data.roleId))
+            && get(rolePath(sid, request.resource.data.roleId)).data.rank <= myRank(sid)
+            && request.resource.data.rank == get(rolePath(sid, request.resource.data.roleId)).data.rank
+            && request.resource.data.perms == get(rolePath(sid, request.resource.data.roleId)).data.perms)
+          // Re-sync rank and perms after the member's role was edited.
+          || (isMember(sid) && changedOnly(['rank', 'perms'])
+            && resource.data.get('roleId', 'owner') != 'owner'
+            && exists(rolePath(sid, resource.data.roleId))
+            && request.resource.data.rank == get(rolePath(sid, resource.data.roleId)).data.rank
+            && request.resource.data.perms == get(rolePath(sid, resource.data.roleId)).data.perms)
+          // Pick up to 3 roles offered by the server's onboarding.
+          || (isSelf(uid) && changedOnly(['tags'])
+            && request.resource.data.tags is list
+            && request.resource.data.tags.size() <= 3
+            && (request.resource.data.tags.size() == 0
+                || (exists(configPath(sid))
+                    && request.resource.data.tags.hasOnly(get(configPath(sid)).data.roleOptions))));
 
         allow delete: if
           (isSelf(uid) && resource.data.role != 'owner')
-          || (isServerAdmin(sid) && resource.data.role != 'owner'
-              && (roleOf(sid) == 'owner' || resource.data.role in ['moderator', 'member']))
-          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+          || (!isSelf(uid) && resource.data.role != 'owner' && can(sid, 'kickMembers') && rankOf(resource.data) < myRank(sid))
+          || serverGone(sid);
+      }
+
+      // Roles: rank 0-99 (the owner's rank 100 isn't a role document).
+      match /roles/{rid} {
+        function validRole(d) {
+          return d.keys().hasOnly(['name', 'color', 'rank', 'perms', 'icon', 'createdAt'])
+            && isString(d.name, 1, 32)
+            && isHex(d.color)
+            && d.rank is int && d.rank >= 0 && d.rank <= 99
+            && d.perms is list && d.perms.hasOnly(allPerms())
+            && (d.icon == null || isString(d.icon, 1, 16))
+            && d.createdAt is timestamp;
+        }
+        // Built-in roles keep their ranks: member 1, explorer 0.
+        function builtinRankOk(d) {
+          return (rid != 'member' || d.rank == 1) && (rid != 'explorer' || d.rank == 0);
+        }
+        allow read: if isMember(sid);
+        // You can't hand out permissions you don't have yourself (the owner has all).
+        function grantable(d) {
+          return myRank(sid) >= 100 || d.perms.hasOnly(permsOf(memberOf(sid, request.auth.uid)));
+        }
+        allow create: if rid != 'owner' && rid.matches('^[A-Za-z0-9_-]{1,40}$')
+          && validRole(request.resource.data) && builtinRankOk(request.resource.data)
+          && request.resource.data.createdAt == request.time
+          && (creatingServer(sid)
+              || (can(sid, 'manageRoles') && request.resource.data.rank < myRank(sid) && grantable(request.resource.data)));
+        allow update: if can(sid, 'manageRoles')
+          && validRole(request.resource.data) && builtinRankOk(request.resource.data)
+          && unchanged('createdAt')
+          && resource.data.rank < myRank(sid)
+          && request.resource.data.rank < myRank(sid)
+          && grantable(request.resource.data);
+        allow delete: if (!(rid in ['member', 'explorer']) && can(sid, 'manageRoles') && resource.data.rank < myRank(sid))
+          || serverGone(sid);
+      }
+
+      // Server onboarding flow.
+      match /config/{docId} {
+        allow read: if isMember(sid);
+        allow create, update: if docId == 'onboarding' && can(sid, 'manageServer')
+          && request.resource.data.keys().hasOnly(['enabled', 'rolesEnabled', 'rolesTitle', 'roleOptions', 'maxRoles', 'notificationsEnabled', 'customizationsEnabled', 'updatedAt'])
+          && request.resource.data.enabled is bool
+          && request.resource.data.rolesEnabled is bool
+          && isString(request.resource.data.rolesTitle, 0, 120)
+          && request.resource.data.roleOptions is list && request.resource.data.roleOptions.size() <= 10
+          && request.resource.data.maxRoles is int && request.resource.data.maxRoles >= 1 && request.resource.data.maxRoles <= 3
+          && request.resource.data.notificationsEnabled is bool
+          && request.resource.data.customizationsEnabled is bool
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if can(sid, 'manageServer') || serverGone(sid);
       }
 
       match /channels/{cid} {
+        // Channel names are visible to members; messages check canView().
         allow read: if isMember(sid);
-        allow create: if isServerAdminAfter(sid)
+        allow create: if (creatingServer(sid) || can(sid, 'manageChannels'))
           && cid.matches('^[a-z0-9][a-z0-9-]{0,31}$')
-          && request.resource.data.keys().hasOnly(['name', 'description', 'position', 'createdAt', 'lastMessageAt'])
+          && request.resource.data.keys().hasOnly(['name', 'description', 'position', 'type', 'postRoles', 'readPublic', 'history', 'createdAt', 'lastMessageAt'])
           && request.resource.data.name == cid
           && isString(request.resource.data.description, 0, 200)
           && request.resource.data.position is int
+          && validChannelOptions(request.resource.data)
           && request.resource.data.createdAt == request.time
           && request.resource.data.lastMessageAt == request.time;
         allow update: if
           (isMember(sid) && changedOnly(['lastMessageAt']) && request.resource.data.lastMessageAt == request.time)
-          || (isServerAdmin(sid) && changedOnly(['description', 'position'])
-              && isString(request.resource.data.description, 0, 200) && request.resource.data.position is int);
-        allow delete: if isServerAdmin(sid)
-          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+          || (can(sid, 'manageChannels') && changedOnly(['description', 'position', 'type', 'postRoles', 'readPublic', 'history'])
+              && isString(request.resource.data.description, 0, 200) && request.resource.data.position is int
+              && validChannelOptions(request.resource.data));
+        allow delete: if can(sid, 'manageChannels') || serverGone(sid);
+
+        function rateTick(path) {
+          return getAfter(/databases/$(database)/documents/servers/$(sid)/rate/$(request.auth.uid)).data.last == request.time
+            && getAfter(/databases/$(database)/documents/servers/$(sid)/rate/$(request.auth.uid)).data.lastMessage == path;
+        }
 
         match /messages/{mid} {
-          allow read: if isMember(sid);
+          allow read: if canView(sid, cid);
           // Every message must be paired with a rate-limit tick in the same
           // batch, and only one message can match that tick.
           allow create: if isMember(sid) && isActive()
+            && canPostIn(sid, get(channelPath(sid, cid)).data)
             && validNewMessage(request.resource.data)
-            && getAfter(/databases/$(database)/documents/servers/$(sid)/rate/$(me())).data.last == request.time
-            && getAfter(/databases/$(database)/documents/servers/$(sid)/rate/$(me())).data.lastMessage == cid + '/' + mid;
-          allow update: if isMember(sid) && (onlyOwnReactionChanged() || validAuthorEdit());
-          allow delete: if isMember(sid) && (resource.data.authorId == me() || isServerMod(sid));
+            && request.resource.data.get('held', false) == false
+            && request.resource.data.get('kind', 'msg') == kindFor(chanType(get(channelPath(sid, cid)).data))
+            && (request.resource.data.get('kind', 'msg') == 'msg' || isString(request.resource.data.get('title', ''), 1, 120))
+            && rateTick(cid + '/' + mid);
+          allow update: if canView(sid, cid) && (
+            onlyOwnReactionChanged()
+            || validAuthorEdit()
+            // "Edit messages" lets a moderator fix posts by people ranked below them.
+            || (resource.data.authorId != me() && can(sid, 'editMessages') && outranks(sid, resource.data.authorId)
+                && changedOnly(['text', 'title', 'url', 'editedAt'])
+                && isString(request.resource.data.text, 0, 4000)
+                && request.resource.data.editedAt == request.time)
+            // "Delete images" removes attachments, never adds them.
+            || (resource.data.authorId != me() && can(sid, 'deleteImages') && outranks(sid, resource.data.authorId)
+                && changedOnly(['attachments'])
+                && request.resource.data.attachments is list
+                && request.resource.data.attachments.size() < resource.data.attachments.size())
+            // Feedback threads count their replies.
+            || (changedOnly(['replyCount', 'lastReplyAt'])
+                && request.resource.data.replyCount == resource.data.get('replyCount', 0) + 1
+                && request.resource.data.lastReplyAt == request.time));
+          allow delete: if isMember(sid) && (resource.data.authorId == me()
+            || (can(sid, 'deleteMessages') && outranks(sid, resource.data.authorId)));
 
           match /files/{fileId} {
-            allow read: if isMember(sid);
+            allow read: if canView(sid, cid);
             allow create: if isMember(sid) && validInlineFile();
-            allow delete: if isMember(sid) && (resource.data.authorId == me() || isServerMod(sid));
+            allow delete: if isMember(sid) && (resource.data.authorId == me()
+              || can(sid, 'deleteMessages') || can(sid, 'deleteImages'));
+          }
+
+          // Discussion under a feedback post.
+          match /replies/{rid} {
+            allow read: if canView(sid, cid);
+            allow create: if canView(sid, cid) && isActive()
+              && validNewMessage(request.resource.data)
+              && request.resource.data.get('kind', 'msg') == 'msg'
+              && request.resource.data.get('held', false) == false
+              && rateTick(cid + '/' + mid + '/' + rid);
+            allow update: if canView(sid, cid) && (onlyOwnReactionChanged() || validAuthorEdit());
+            allow delete: if isMember(sid) && (resource.data.authorId == me()
+              || (can(sid, 'deleteMessages') && outranks(sid, resource.data.authorId)));
           }
         }
 
@@ -435,38 +634,37 @@ service cloud.firestore {
       }
 
       match /bans/{uid} {
-        allow read: if isServerMod(sid) || isSelf(uid);
-        allow create: if isServerAdmin(sid) && !isSelf(uid)
+        allow read: if can(sid, 'banMembers') || can(sid, 'kickMembers') || isSelf(uid);
+        allow create: if can(sid, 'banMembers') && !isSelf(uid)
           && request.resource.data.keys().hasOnly(['by', 'at'])
           && request.resource.data.by == me()
           && request.resource.data.at == request.time
-          && (!exists(memberPath(sid, uid)) || get(memberPath(sid, uid)).data.role != 'owner');
-        allow delete: if isServerAdmin(sid)
-          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+          && outranks(sid, uid)
+          && get(serverPath(sid)).data.ownerId != uid;
+        allow delete: if can(sid, 'banMembers') || serverGone(sid);
       }
 
       match /invites/{code} {
-        allow read: if isServerMod(sid);
-        allow create: if isServerMod(sid)
+        allow read: if can(sid, 'manageInvites');
+        allow create: if can(sid, 'manageInvites')
           && request.resource.data.keys().hasOnly(['code', 'createdBy', 'createdAt', 'expiresAt'])
           && request.resource.data.code == code
           && request.resource.data.createdBy == me()
           && request.resource.data.createdAt == request.time
           && (request.resource.data.expiresAt == null || request.resource.data.expiresAt is timestamp)
           && existsAfter(/databases/$(database)/documents/invites/$(code));
-        allow delete: if isServerMod(sid)
-          || (!existsAfter(serverPath(sid)) && get(serverPath(sid)).data.ownerId == me());
+        allow delete: if can(sid, 'manageInvites') || serverGone(sid);
       }
 
       match /media/{kind} {
         allow read: if signedIn();
-        allow create, update: if isServerAdmin(sid)
+        allow create, update: if can(sid, 'manageServer')
           && kind == 'banner'
           && request.resource.data.keys().hasOnly(['data', 'updatedAt'])
           && isString(request.resource.data.data, 1, 900000)
           && request.resource.data.data.matches('^data:image/(webp|png|jpeg);base64,.*')
           && request.resource.data.updatedAt == request.time;
-        allow delete: if isServerAdmin(sid) || isAdmin();
+        allow delete: if can(sid, 'manageServer') || isAdmin();
       }
     }
 
@@ -475,18 +673,23 @@ service cloud.firestore {
       allow list: if false;
       allow create: if code.matches('^[A-Za-z0-9]{6,12}$')
         && request.resource.data.keys().hasOnly(['serverId', 'createdBy', 'createdAt', 'expiresAt'])
-        && isServerMod(request.resource.data.serverId)
+        && can(request.resource.data.serverId, 'manageInvites')
         && request.resource.data.createdBy == me()
         && request.resource.data.createdAt == request.time
         && (request.resource.data.expiresAt == null || request.resource.data.expiresAt is timestamp);
-      allow delete: if isServerMod(resource.data.serverId)
-        || (!existsAfter(serverPath(resource.data.serverId)) && get(serverPath(resource.data.serverId)).data.ownerId == me());
+      allow delete: if can(resource.data.serverId, 'manageInvites') || serverGone(resource.data.serverId);
     }
 
     // ── Messages (shared shape) ─────────────────────────────────────
     function validNewMessage(d) {
-      return d.keys().hasOnly(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments'])
+      return d.keys().hasOnly(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments', 'held', 'kind', 'title', 'url', 'replyCount'])
         && d.keys().hasAll(['authorId', 'text', 'createdAt', 'editedAt', 'replyTo', 'reactions', 'attachments'])
+        && d.get('held', false) is bool
+        && d.get('kind', 'msg') in ['msg', 'post', 'feedback']
+        && isString(d.get('title', ''), 0, 120)
+        && isString(d.get('url', ''), 0, 500)
+        && (d.get('url', '') == '' || d.get('url', '').matches('^https?://.*'))
+        && d.get('replyCount', 0) == 0
         && d.authorId == request.auth.uid
         && isString(d.text, 0, 4000)
         && d.createdAt == request.time
@@ -512,7 +715,9 @@ service cloud.firestore {
     }
     function validAuthorEdit() {
       return resource.data.authorId == request.auth.uid
-        && changedOnly(['text', 'editedAt'])
+        && changedOnly(['text', 'title', 'url', 'editedAt'])
+        && isString(request.resource.data.get('title', ''), 0, 120)
+        && isString(request.resource.data.get('url', ''), 0, 500)
         && isString(request.resource.data.text, 0, 4000)
         && request.resource.data.editedAt == request.time;
     }
@@ -531,15 +736,55 @@ service cloud.firestore {
         && request.resource.data.at == request.time;
     }
 
-    // ── Direct messages (members only — no admin access) ────────────
-    function isDmMember(dmId) { return signedIn() && request.auth.uid in dmId.split('_'); }
-    function dmOther(dmId) {
-      let parts = dmId.split('_');
+    // ── Friends ─────────────────────────────────────────────────────
+    function pairOther(pairId) {
+      let parts = pairId.split('_');
       return parts[0] == request.auth.uid ? parts[1] : parts[0];
     }
-    function notBlockedBy(other) {
-      return !exists(/databases/$(database)/documents/users/$(other)/blocked/$(request.auth.uid));
+    function friendPath(pairId) { return /databases/$(database)/documents/friendships/$(pairId); }
+    function friendsAccepted(pairId) {
+      return exists(friendPath(pairId)) && get(friendPath(pairId)).data.status == 'accepted';
     }
+    // Neither side has blocked the other.
+    function notBlockedEither(other) {
+      return !exists(/databases/$(database)/documents/users/$(other)/blocked/$(request.auth.uid))
+        && !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(other));
+    }
+
+    match /friendships/{fid} {
+      allow get: if signedIn() && request.auth.uid in fid.split('_');
+      allow list: if signedIn() && request.auth.uid in resource.data.members;
+      allow create: if isActive()
+        && fid.split('_').size() == 2
+        && request.auth.uid in fid.split('_')
+        && request.resource.data.keys().hasOnly(['members', 'requester', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && request.resource.data.members[0] + '_' + request.resource.data.members[1] == fid
+        && request.resource.data.requester == me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && exists(profilePath(pairOther(fid)))
+        && get(profilePath(pairOther(fid))).data.get('status', 'active') == 'active'
+        && get(profilePath(pairOther(fid))).data.get('dmPolicy', 'everyone') == 'everyone'
+        && notBlockedEither(pairOther(fid));
+      // Only the person who received the request can accept it.
+      allow update: if signedIn() && request.auth.uid in resource.data.members
+        && resource.data.requester != me()
+        && resource.data.status == 'pending'
+        && request.resource.data.status == 'accepted'
+        && changedOnly(['status', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && notBlockedEither(pairOther(fid));
+      // Decline, cancel, or unfriend.
+      allow delete: if signedIn() && request.auth.uid in resource.data.members;
+    }
+
+    // ── Direct messages (members only — no admin access) ────────────
+    function isDmMember(dmId) { return signedIn() && request.auth.uid in dmId.split('_'); }
+    function dmOther(dmId) { return pairOther(dmId); }
 
     match /dms/{dmId} {
       allow get: if isDmMember(dmId);
@@ -552,18 +797,28 @@ service cloud.firestore {
         && request.resource.data.members[0] + '_' + request.resource.data.members[1] == dmId
         && request.resource.data.createdAt == request.time
         && request.resource.data.lastMessageAt == request.time
-        && get(profilePath(dmOther(dmId))).data.get('dmPolicy', 'everyone') == 'everyone'
-        && notBlockedBy(dmOther(dmId));
+        // DMs are for friends (or a pending request the opener sent).
+        && exists(friendPath(dmId))
+        && (get(friendPath(dmId)).data.status == 'accepted' || get(friendPath(dmId)).data.requester == me())
+        && notBlockedEither(dmOther(dmId));
       allow update: if isDmMember(dmId)
         && changedOnly(['lastMessageAt'])
         && request.resource.data.lastMessageAt == request.time;
       allow delete: if false;
 
       match /messages/{mid} {
-        allow read: if isDmMember(dmId);
+        // Held messages (sent while the friend request was pending) stay
+        // hidden from the recipient until the request is accepted.
+        allow read: if isDmMember(dmId)
+          && (resource.data.authorId == me() || resource.data.get('held', false) == false || friendsAccepted(dmId));
         allow create: if isDmMember(dmId) && isActive()
           && validNewMessage(request.resource.data)
-          && notBlockedBy(dmOther(dmId));
+          && request.resource.data.get('kind', 'msg') == 'msg'
+          && exists(friendPath(dmId))
+          && (friendsAccepted(dmId)
+              ? request.resource.data.get('held', false) == false
+              : (get(friendPath(dmId)).data.requester == me() && request.resource.data.get('held', false) == true))
+          && notBlockedEither(dmOther(dmId));
         allow update: if isDmMember(dmId) && (onlyOwnReactionChanged() || validAuthorEdit());
         allow delete: if isDmMember(dmId) && resource.data.authorId == me();
 
@@ -576,7 +831,7 @@ service cloud.firestore {
 
       match /typing/{uid} {
         allow read: if isDmMember(dmId);
-        allow create, update: if isDmMember(dmId) && isSelf(uid) && validTyping();
+        allow create, update: if isDmMember(dmId) && isSelf(uid) && validTyping() && friendsAccepted(dmId);
         allow delete: if isSelf(uid);
       }
     }
@@ -642,12 +897,12 @@ service cloud.firestore {
         && request.resource.data.name is string && request.resource.data.name.matches('^[a-z0-9_]{2,32}$')
         && request.resource.data.createdBy == me()
         && ((request.resource.data.ownerType == 'user' && request.resource.data.ownerId == me())
-            || (request.resource.data.ownerType == 'server' && isServerAdmin(request.resource.data.ownerId)))
+            || (request.resource.data.ownerType == 'server' && can(request.resource.data.ownerId, 'manageEmojis')))
         && isString(request.resource.data.data, 1, 90000)
         && request.resource.data.data.matches('^data:image/(webp|png|gif);base64,.*')
         && request.resource.data.createdAt == request.time;
       allow delete: if (signedIn() && resource.data.createdBy == me())
-        || (resource.data.ownerType == 'server' && isServerAdmin(resource.data.ownerId))
+        || (resource.data.ownerType == 'server' && can(resource.data.ownerId, 'manageEmojis'))
         || isAdmin();
     }
 

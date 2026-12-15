@@ -3,66 +3,91 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { BANNER_IMAGE, compressImage, pickImageFile } from "../lib/images";
 import { defaultTagText, isOffensiveText } from "../lib/profile";
 import {
+  DEFAULT_ONBOARDING,
   DEFAULT_RATE_LIMIT,
   INVITE_BASE,
   MAX_RATE_LIMIT,
   MIN_RATE_LIMIT,
+  assignRole,
   banMember,
-  canManage,
   createInvite,
+  createRole,
   deleteChannel,
+  deleteRole,
   deleteServer,
   kickMember,
+  memberCan,
+  outranks,
   revokeInvite,
-  setRole,
+  roleFor,
+  saveOnboarding,
   setServerBannerImage,
   setServerNameTag,
+  setServerTheme,
   unbanMember,
   updateChannel,
+  updateRole,
   updateServer,
   watchBans,
   watchInvites,
   watchMembers,
+  watchOnboarding,
+  type ChannelOptions,
 } from "../lib/servers";
 import { useUsers } from "../lib/store";
 import { bannerCss } from "../lib/style";
-import type { BannerSpec, Channel, Invite, NameTag, Server, ServerMember, ServerRole } from "../lib/types";
+import { MAX_ROLE_RANK, OWNER_RANK, PERMISSIONS, type BannerSpec, type Channel, type Invite, type NameTag, type Permission, type Role, type Server, type ServerMember, type ServerOnboarding, type ServerTheme } from "../lib/types";
+import { gradientCss } from "../theme/themes";
 import { Avatar, NameTagChip, StyledName } from "./Avatar";
+import { ChannelOptionsFields } from "./ChannelOptions";
 import { GradientEditor } from "./GradientEditor";
-import { ChevronIcon, ClockIcon, CopyIcon, GearIcon, HashIcon, LinkIcon, ShieldIcon, SmileIcon, TagIcon, TrashIcon, UsersIcon, XIcon } from "./Icons";
+import { ChevronIcon, ClockIcon, CopyIcon, CrownIcon, GearIcon, HashIcon, LinkIcon, PaletteIcon, PlusIcon, ShieldIcon, SmileIcon, TagIcon, TrashIcon, UsersIcon, XIcon } from "./Icons";
 import { ConfirmModal, IconPicker, Modal } from "./Modals";
 import { EmojiManager } from "./Settings";
+import { ChannelGlyph } from "./Sidebar";
 import { useToast } from "./Toasts";
 import { formatDateTime } from "../lib/format";
 
-export type ServerSettingsTab = "overview" | "channels" | "members" | "invites" | "nametag" | "antispam" | "emoji" | "danger";
+export type ServerSettingsTab = "overview" | "channels" | "roles" | "members" | "invites" | "onboarding" | "theme" | "nametag" | "antispam" | "emoji" | "danger";
 
 type Tab = ServerSettingsTab;
 
-const ROLE_NAMES: Record<ServerRole, string> = { owner: "Owner", admin: "Admin", moderator: "Moderator", member: "Member" };
 const TAG_ICONS = ["⭐", "🔥", "💎", "⚡", "🎮", "🎨", "🎵", "🌙", "🌸", "🍀", "👑", "🚀", "🛡️", "💜", "🐉", "☕"];
+const ROLE_COLORS = ["#ff6b81", "#f5b942", "#3ee08f", "#22d3ee", "#7c5cff", "#f472b6", "#9aa0b4", "#fb923c"];
 
 interface Props {
   open: boolean;
   onClose: () => void;
   server: Server;
-  role: ServerRole | null;
+  member: ServerMember;
+  roles: Role[];
   initialTab?: ServerSettingsTab;
   channels: Channel[];
   me: string;
   onDeleted: () => void;
 }
 
-export function ServerSettingsModal({ open, onClose, server, role, initialTab, channels, me, onDeleted }: Props) {
-  const admin = canManage(role);
+export function ServerSettingsModal({ open, onClose, server, member, roles, initialTab, channels, me, onDeleted }: Props) {
+  const can = (p: Permission) => memberCan(member, p);
+  const isOwner = member.rank >= OWNER_RANK;
   const tabs = useMemo(() => {
     const t: { id: Tab; label: string; icon: ReactNode }[] = [];
-    if (admin) t.push({ id: "overview", label: "Overview", icon: <GearIcon /> }, { id: "channels", label: "Channels", icon: <HashIcon /> });
-    t.push({ id: "members", label: "Members & Roles", icon: <UsersIcon /> }, { id: "invites", label: "Invites", icon: <LinkIcon /> });
-    if (admin) t.push({ id: "nametag", label: "Name Tag", icon: <TagIcon /> }, { id: "antispam", label: "Anti-spam", icon: <ShieldIcon /> }, { id: "emoji", label: "Custom Emojis", icon: <SmileIcon /> });
-    if (role === "owner") t.push({ id: "danger", label: "Delete server", icon: <TrashIcon /> });
+    if (can("manageServer")) t.push({ id: "overview", label: "Overview", icon: <GearIcon /> });
+    if (can("manageChannels")) t.push({ id: "channels", label: "Channels", icon: <HashIcon /> });
+    if (can("manageRoles")) t.push({ id: "roles", label: "Roles", icon: <ShieldIcon /> });
+    t.push({ id: "members", label: "Members", icon: <UsersIcon /> });
+    if (can("manageInvites")) t.push({ id: "invites", label: "Invites", icon: <LinkIcon /> });
+    if (can("manageServer"))
+      t.push(
+        { id: "onboarding", label: "Onboarding", icon: <PlusIcon /> },
+        { id: "theme", label: "Color theme", icon: <PaletteIcon /> },
+        { id: "nametag", label: "Name Tag", icon: <TagIcon /> },
+        { id: "antispam", label: "Anti-spam", icon: <ShieldIcon /> },
+      );
+    if (can("manageEmojis")) t.push({ id: "emoji", label: "Custom Emojis", icon: <SmileIcon /> });
+    if (isOwner) t.push({ id: "danger", label: "Delete server", icon: <TrashIcon /> });
     return t;
-  }, [admin, role]);
+  }, [member]); // eslint-disable-line react-hooks/exhaustive-deps
   const [tab, setTab] = useState<Tab>(tabs[0].id);
   useEffect(() => {
     if (open) setTab(tabs.some((t) => t.id === initialTab) ? initialTab! : tabs[0].id);
@@ -90,12 +115,15 @@ export function ServerSettingsModal({ open, onClose, server, role, initialTab, c
           <motion.div key={tab} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}>
             <h2 className="st-title">{tabs.find((t) => t.id === tab)?.label}</h2>
             {tab === "overview" && <OverviewTab server={server} />}
-            {tab === "channels" && <ChannelsTab server={server} channels={channels} />}
-            {tab === "members" && <MembersTab server={server} role={role} me={me} />}
+            {tab === "channels" && <ChannelsTab server={server} channels={channels} roles={roles} />}
+            {tab === "roles" && <RolesTab server={server} member={member} roles={roles} />}
+            {tab === "members" && <MembersTab server={server} member={member} roles={roles} me={me} />}
             {tab === "invites" && <InvitesTab server={server} me={me} />}
+            {tab === "onboarding" && <OnboardingTab server={server} member={member} roles={roles} />}
+            {tab === "theme" && <ThemeTab server={server} />}
             {tab === "nametag" && <NameTagTab server={server} />}
             {tab === "antispam" && <AntiSpamTab server={server} />}
-            {tab === "emoji" && <EmojiManager uid={me} ownerType="server" ownerId={server.id} canEdit={admin} />}
+            {tab === "emoji" && <EmojiManager uid={me} ownerType="server" ownerId={server.id} canEdit={can("manageEmojis")} />}
             {tab === "danger" && <DangerTab server={server} me={me} onDeleted={onDeleted} />}
           </motion.div>
         </AnimatePresence>
@@ -114,7 +142,7 @@ function useSaver() {
       if (ok) toast(ok);
       return true;
     } catch (e) {
-      toast(e instanceof Error && !e.message.includes("permission") ? e.message : "You don't have permission to do that.", "error");
+      toast(e instanceof Error && !e.message.includes("permission") && !e.message.startsWith("Firebase") ? e.message : "You don't have permission to do that.", "error");
       return false;
     } finally {
       setBusy(false);
@@ -190,10 +218,12 @@ function OverviewTab({ server }: { server: Server }) {
 
 /* ---------------- Channels ---------------- */
 
-function ChannelsTab({ server, channels }: { server: Server; channels: Channel[] }) {
+function ChannelsTab({ server, channels, roles }: { server: Server; channels: Channel[]; roles: Role[] }) {
   const { busy, run } = useSaver();
   const [confirm, setConfirm] = useState<Channel | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
   const [descs, setDescs] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, ChannelOptions>>({});
   const move = (i: number, dir: -1 | 1) => {
     const a = channels[i];
     const b = channels[i + dir];
@@ -203,35 +233,70 @@ function ChannelsTab({ server, channels }: { server: Server; channels: Channel[]
       await updateChannel(server.id, b.id, { position: a.position });
     });
   };
+  const optsOf = (c: Channel): ChannelOptions => drafts[c.id] ?? { type: c.type, postRoles: c.postRoles, readPublic: c.readPublic, history: c.history };
   return (
     <>
-      <p className="st-desc">Rename by deleting and recreating; reorder with the arrows. Members see channels in this order.</p>
+      <p className="st-desc">Reorder with the arrows. Open a channel to change its type, who can post, who can read, and how much history members see.</p>
       <div className="ch-list">
-        {channels.map((c, i) => (
-          <div key={c.id} className="ch-row">
-            <span className="hash">#</span>
-            <div className="ch-main">
-              <div className="ch-name">{c.name}</div>
-              <input
-                className="input slim"
-                placeholder="Channel description"
-                maxLength={200}
-                value={descs[c.id] ?? c.description}
-                onChange={(e) => setDescs({ ...descs, [c.id]: e.target.value })}
-                onBlur={() => descs[c.id] !== undefined && descs[c.id] !== c.description && void run(() => updateChannel(server.id, c.id, { description: descs[c.id].trim() }), "Description saved")}
-              />
+        {channels.map((c, i) => {
+          const o = optsOf(c);
+          const dirty = !!drafts[c.id] && JSON.stringify(drafts[c.id]) !== JSON.stringify({ type: c.type, postRoles: c.postRoles, readPublic: c.readPublic, history: c.history });
+          return (
+            <div key={c.id} className={`ch-block ${open === c.id ? "open" : ""}`}>
+              <div className="ch-row">
+                <span className={`hash type-${c.type}`}>
+                  <ChannelGlyph type={c.type} />
+                </span>
+                <div className="ch-main">
+                  <div className="ch-name">
+                    {c.name} <span className="dim small">· {c.type}{c.postRoles.length ? " · restricted" : ""}{c.history === "since-open" ? " · since first open" : ""}</span>
+                  </div>
+                  <input
+                    className="input slim"
+                    placeholder="Channel description"
+                    maxLength={200}
+                    value={descs[c.id] ?? c.description}
+                    onChange={(e) => setDescs({ ...descs, [c.id]: e.target.value })}
+                    onBlur={() => descs[c.id] !== undefined && descs[c.id] !== c.description && void run(() => updateChannel(server.id, c.id, { description: descs[c.id].trim() }), "Description saved")}
+                  />
+                </div>
+                <button className={`icon-btn ${open === c.id ? "on" : ""}`} onClick={() => setOpen(open === c.id ? null : c.id)} title="Channel settings">
+                  <GearIcon />
+                </button>
+                <button className="icon-btn" disabled={busy || i === 0} onClick={() => move(i, -1)} title="Move up">
+                  <ChevronIcon style={{ transform: "rotate(-90deg)" }} />
+                </button>
+                <button className="icon-btn" disabled={busy || i === channels.length - 1} onClick={() => move(i, 1)} title="Move down">
+                  <ChevronIcon style={{ transform: "rotate(90deg)" }} />
+                </button>
+                <button className="icon-btn danger" disabled={busy || channels.length <= 1} onClick={() => setConfirm(c)} title="Delete channel">
+                  <TrashIcon />
+                </button>
+              </div>
+              <AnimatePresence initial={false}>
+                {open === c.id && (
+                  <motion.div className="ch-edit" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}>
+                    <ChannelOptionsFields value={o} onChange={(v) => setDrafts({ ...drafts, [c.id]: v })} roles={roles} disabled={busy} />
+                    {o.type !== c.type && <p className="info-text">Existing messages keep their old look; new ones use the new type.</p>}
+                    <div className="actions left">
+                      <button
+                        className="btn primary"
+                        disabled={!dirty || busy}
+                        onClick={() =>
+                          void run(() => updateChannel(server.id, c.id, o), "Channel updated").then((ok) => {
+                            if (ok) setDrafts(({ [c.id]: _, ...rest }) => rest);
+                          })
+                        }
+                      >
+                        Save channel
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
-            <button className="icon-btn" disabled={busy || i === 0} onClick={() => move(i, -1)} title="Move up">
-              <ChevronIcon style={{ transform: "rotate(-90deg)" }} />
-            </button>
-            <button className="icon-btn" disabled={busy || i === channels.length - 1} onClick={() => move(i, 1)} title="Move down">
-              <ChevronIcon style={{ transform: "rotate(90deg)" }} />
-            </button>
-            <button className="icon-btn danger" disabled={busy || channels.length <= 1} onClick={() => setConfirm(c)} title="Delete channel">
-              <TrashIcon />
-            </button>
-          </div>
-        ))}
+          );
+        })}
       </div>
       <ConfirmModal
         open={!!confirm}
@@ -246,68 +311,226 @@ function ChannelsTab({ server, channels }: { server: Server; channels: Channel[]
   );
 }
 
+/* ---------------- Roles ---------------- */
+
+function RoleEditor({ initial, maxRank, myPerms, isOwner, builtin, onSave, onCancel, busy }: { initial: Omit<Role, "id">; maxRank: number; myPerms: Permission[]; isOwner: boolean; builtin: boolean; onSave: (r: Omit<Role, "id">) => void; onCancel: () => void; busy: boolean }) {
+  const [r, setR] = useState(initial);
+  const togglePerm = (p: Permission) => setR({ ...r, perms: r.perms.includes(p) ? r.perms.filter((x) => x !== p) : [...r.perms, p] });
+  return (
+    <div className="role-editor">
+      <div className="row-inline">
+        <input className="input" placeholder="Role name, e.g. AI-Expert" maxLength={32} value={r.name} onChange={(e) => setR({ ...r, name: e.target.value })} />
+        <input className="input icon-in" placeholder="🙂" maxLength={4} value={r.icon ?? ""} onChange={(e) => setR({ ...r, icon: e.target.value.trim() || null })} title="Icon (optional emoji)" />
+      </div>
+      <div className="role-colors">
+        {ROLE_COLORS.map((c) => (
+          <button key={c} className={`rc ${r.color === c ? "on" : ""}`} style={{ background: c }} onClick={() => setR({ ...r, color: c })} aria-label={`Color ${c}`} />
+        ))}
+        <input type="color" value={r.color} onChange={(e) => setR({ ...r, color: e.target.value })} aria-label="Custom color" />
+      </div>
+      <div className="field">
+        <label>
+          Rank <b>{r.rank}</b> <span className="dim small">· 100 owner · 1 member · 0 explorer. You can only manage roles ranked below {maxRank + 1}.</span>
+        </label>
+        <input type="range" className="range" min={builtin ? r.rank : 2} max={builtin ? r.rank : maxRank} disabled={builtin} value={r.rank} onChange={(e) => setR({ ...r, rank: Number(e.target.value) })} style={{ ["--pct" as string]: `${(r.rank / Math.max(1, maxRank)) * 100}%` }} />
+      </div>
+      <div className="perm-grid">
+        {PERMISSIONS.map((p) => {
+          const allowed = isOwner || myPerms.includes(p.id);
+          return (
+            <label key={p.id} className={`perm ${allowed ? "" : "disabled"}`} title={allowed ? p.desc : "You can't grant a permission you don't have."}>
+              <input type="checkbox" disabled={!allowed} checked={r.perms.includes(p.id)} onChange={() => togglePerm(p.id)} />
+              <span>
+                <b>{p.label}</b>
+                <span className="dim small">{p.desc}</span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <div className="actions left">
+        <button className="btn secondary" onClick={onCancel}>
+          Cancel
+        </button>
+        <button className="btn primary" disabled={busy || !r.name.trim()} onClick={() => onSave({ ...r, name: r.name.trim() })}>
+          Save role
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RolesTab({ server, member, roles }: { server: Server; member: ServerMember; roles: Role[] }) {
+  const { busy, run } = useSaver();
+  const [members, setMembers] = useState<ServerMember[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<Role | null>(null);
+  useEffect(() => watchMembers(server.id, setMembers), [server.id]);
+  const isOwner = member.rank >= OWNER_RANK;
+  const maxRank = Math.min(MAX_ROLE_RANK, member.rank - 1);
+  const holders = (rid: string) => members.filter((m) => m.roleId === rid);
+  const memberRole = roles.find((r) => r.id === "member");
+  const blank: Omit<Role, "id"> = { name: "", color: ROLE_COLORS[4], rank: Math.max(2, Math.min(10, maxRank)), perms: [], icon: null };
+
+  return (
+    <>
+      <p className="st-desc">
+        Roles carry a rank from 0 to 100 and a set of permissions. You can edit roles and members ranked strictly below you ({member.rank}), and give out roles up to your own rank.
+      </p>
+      <div className="role-list">
+        <div className="role-row locked">
+          <span className="role-dot" style={{ background: "#f5b942" }} />
+          <CrownIcon width={15} height={15} />
+          <b>Owner</b>
+          <span className="rank">100</span>
+          <span className="dim small">All permissions · can't be changed</span>
+        </div>
+        {roles.map((r) => {
+          const canEdit = r.rank < member.rank && memberCan(member, "manageRoles");
+          const builtin = r.id === "member" || r.id === "explorer";
+          return (
+            <div key={r.id} className="role-block">
+              <div className="role-row">
+                <span className="role-dot" style={{ background: r.color }} />
+                {r.icon && <span>{r.icon}</span>}
+                <b style={{ color: r.color }}>{r.name}</b>
+                <span className="rank">{r.rank}</span>
+                <span className="dim small">
+                  {holders(r.id).length} {holders(r.id).length === 1 ? "member" : "members"} · {r.perms.length ? r.perms.map((p) => PERMISSIONS.find((x) => x.id === p)?.label).join(", ") : "no extra permissions"}
+                </span>
+                {canEdit && (
+                  <>
+                    <button className="icon-btn" title="Edit role" onClick={() => setEditing(editing === r.id ? null : r.id)}>
+                      <GearIcon />
+                    </button>
+                    {!builtin && (
+                      <button className="icon-btn danger" title="Delete role" onClick={() => setConfirm(r)}>
+                        <TrashIcon />
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+              <AnimatePresence initial={false}>
+                {editing === r.id && (
+                  <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}>
+                    <RoleEditor
+                      initial={r}
+                      maxRank={maxRank}
+                      myPerms={member.perms}
+                      isOwner={isOwner}
+                      builtin={builtin}
+                      busy={busy}
+                      onCancel={() => setEditing(null)}
+                      onSave={(next) => void run(() => updateRole(server.id, { ...next, id: r.id }, holders(r.id)), "Role saved").then((ok) => ok && setEditing(null))}
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          );
+        })}
+      </div>
+      {maxRank >= 2 && (
+        <>
+          {editing === "new" ? (
+            <RoleEditor initial={blank} maxRank={maxRank} myPerms={member.perms} isOwner={isOwner} builtin={false} busy={busy} onCancel={() => setEditing(null)} onSave={(r) => void run(() => createRole(server.id, r), `Created @${r.name}`).then((ok) => ok && setEditing(null))} />
+          ) : (
+            <button className="btn secondary" onClick={() => setEditing("new")}>
+              <PlusIcon width={16} height={16} /> Create role
+            </button>
+          )}
+        </>
+      )}
+      <ConfirmModal
+        open={!!confirm}
+        onClose={() => setConfirm(null)}
+        title={`Delete @${confirm?.name}?`}
+        body={`${confirm ? holders(confirm.id).length : 0} members with this role go back to Member.`}
+        confirm="Delete role"
+        danger
+        onConfirm={() => deleteRole(server.id, confirm!.id, holders(confirm!.id), memberRole)}
+      />
+    </>
+  );
+}
+
 /* ---------------- Members ---------------- */
 
-function MembersTab({ server, role, me }: { server: Server; role: ServerRole | null; me: string }) {
+function MembersTab({ server, member, roles, me }: { server: Server; member: ServerMember; roles: Role[]; me: string }) {
   const { busy, run } = useSaver();
   const [members, setMembers] = useState<ServerMember[]>([]);
   const [bans, setBans] = useState<string[]>([]);
   const [q, setQ] = useState("");
   const [confirm, setConfirm] = useState<{ kind: "kick" | "ban"; uid: string } | null>(null);
   useEffect(() => watchMembers(server.id, setMembers), [server.id]);
-  useEffect(() => watchBans(server.id, setBans), [server.id]);
+  useEffect(() => (memberCan(member, "banMembers") || memberCan(member, "kickMembers") ? watchBans(server.id, setBans) : undefined), [server.id, member]);
   const users = useUsers([...members.map((m) => m.uid), ...bans].slice(0, 400));
-  const isOwner = role === "owner";
-  const admin = canManage(role);
-  const order: ServerRole[] = ["owner", "admin", "moderator", "member"];
+  const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
+  const assignable = roles.filter((r) => r.rank <= member.rank);
   const list = members
     .filter((m) => {
       const u = users.get(m.uid);
       const s = q.trim().toLowerCase();
       return !s || u?.username.includes(s) || u?.displayName.toLowerCase().includes(s);
     })
-    .sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
+    .sort((a, b) => b.rank - a.rank);
 
-  const canEdit = (m: ServerMember) => m.uid !== me && m.role !== "owner" && (isOwner || (admin && (m.role === "moderator" || m.role === "member")));
-  const roleOptions: Exclude<ServerRole, "owner">[] = isOwner ? ["admin", "moderator", "member"] : ["moderator", "member"];
+  const above = (m: ServerMember) => m.uid !== me && outranks(member, m);
   const name = (uid: string) => users.get(uid)?.displayName ?? "this member";
 
   return (
     <>
       <p className="st-desc">
-        {members.length} members. Owners manage admins; admins manage moderators. Moderators can delete messages and create invites.
+        {members.length} members. You can change roles for, kick, or ban people ranked below you (your rank: {member.rank}).
       </p>
       <input className="input" placeholder="Search members" value={q} onChange={(e) => setQ(e.target.value)} />
       <div className="member-table">
         {list.map((m) => {
           const u = users.get(m.uid);
+          const role = roleFor(m, roleMap);
+          const editable = above(m) && memberCan(member, "manageRoles") && m.rank < OWNER_RANK;
           return (
             <div key={m.uid} className="mt-row">
               <Avatar user={u} uid={m.uid} size={34} />
               <div className="mt-who">
                 <StyledName user={u} />
-                <div className="dim small">@{u?.username ?? "…"}</div>
+                <div className="dim small">
+                  @{u?.username ?? "…"}
+                  {m.tags.length > 0 && ` · ${m.tags.map((t) => `@${roleMap.get(t)?.name ?? t}`).join(" ")}`}
+                </div>
               </div>
-              {canEdit(m) ? (
-                <select className="input slim select" value={m.role} disabled={busy} onChange={(e) => void run(() => setRole(server.id, m.uid, e.target.value as Exclude<ServerRole, "owner">), "Role updated")}>
-                  {(roleOptions.includes(m.role as Exclude<ServerRole, "owner">) ? roleOptions : [m.role as Exclude<ServerRole, "owner">, ...roleOptions]).map((r) => (
-                    <option key={r} value={r}>
-                      {ROLE_NAMES[r]}
+              {editable ? (
+                <select
+                  className="input slim select"
+                  value={roleMap.has(m.roleId) ? m.roleId : ""}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const r = roleMap.get(e.target.value);
+                    if (r) void run(() => assignRole(server.id, m.uid, r), `${name(m.uid)} is now @${r.name}`);
+                  }}
+                >
+                  {!roleMap.has(m.roleId) && <option value="">{role.name}</option>}
+                  {assignable.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} · {r.rank}
                     </option>
                   ))}
                 </select>
               ) : (
-                <span className={`role-pill rp-${m.role}`}>{ROLE_NAMES[m.role]}</span>
+                <span className="role-pill" style={{ ["--rc" as string]: role.color }}>
+                  {role.icon} {role.name} · {m.rank}
+                </span>
               )}
-              {canEdit(m) && (
-                <>
-                  <button className="ghost-btn" disabled={busy} onClick={() => setConfirm({ kind: "kick", uid: m.uid })}>
-                    Kick
-                  </button>
-                  <button className="ghost-btn danger" disabled={busy} onClick={() => setConfirm({ kind: "ban", uid: m.uid })}>
-                    Ban
-                  </button>
-                </>
+              {above(m) && memberCan(member, "kickMembers") && (
+                <button className="ghost-btn" disabled={busy} onClick={() => setConfirm({ kind: "kick", uid: m.uid })}>
+                  Kick
+                </button>
+              )}
+              {above(m) && memberCan(member, "banMembers") && (
+                <button className="ghost-btn danger" disabled={busy} onClick={() => setConfirm({ kind: "ban", uid: m.uid })}>
+                  Ban
+                </button>
               )}
             </div>
           );
@@ -324,7 +547,7 @@ function MembersTab({ server, role, me }: { server: Server; role: ServerRole | n
               <div className="mt-who">
                 <StyledName user={users.get(uid)} />
               </div>
-              {admin && (
+              {memberCan(member, "banMembers") && (
                 <button className="ghost-btn" disabled={busy} onClick={() => void run(() => unbanMember(server.id, uid), "Unbanned")}>
                   Unban
                 </button>
@@ -342,6 +565,154 @@ function MembersTab({ server, role, me }: { server: Server; role: ServerRole | n
         danger
         onConfirm={() => (confirm!.kind === "ban" ? banMember(server.id, confirm!.uid, me) : kickMember(server.id, confirm!.uid))}
       />
+    </>
+  );
+}
+
+/* ---------------- Onboarding ---------------- */
+
+function OnboardingTab({ server, member, roles }: { server: Server; member: ServerMember; roles: Role[] }) {
+  const { busy, run } = useSaver();
+  const [loaded, setLoaded] = useState<ServerOnboarding | null | undefined>(undefined);
+  const [o, setO] = useState<ServerOnboarding>(DEFAULT_ONBOARDING);
+  const [newRole, setNewRole] = useState("");
+  useEffect(
+    () =>
+      watchOnboarding(server.id, (v) => {
+        setLoaded(v);
+        if (v) setO(v);
+      }),
+    [server.id],
+  );
+  const candidates = roles.filter((r) => r.id !== "member" && r.id !== "explorer");
+  const toggle = (id: string) => setO({ ...o, roleOptions: o.roleOptions.includes(id) ? o.roleOptions.filter((x) => x !== id) : o.roleOptions.length >= 10 ? o.roleOptions : [...o.roleOptions, id] });
+  const canCreate = memberCan(member, "manageRoles") && member.rank > 2;
+  const dirty = loaded === null || JSON.stringify(loaded) !== JSON.stringify(o);
+
+  return (
+    <>
+      <p className="st-desc">New members walk through these steps the first time they open the server. Everyone can revisit them later from the server menu → My server preferences.</p>
+      <label className="ob-toggle big">
+        <input type="checkbox" checked={o.enabled} onChange={(e) => setO({ ...o, enabled: e.target.checked })} />
+        <span>
+          <b>Show onboarding to new members</b>
+          <span className="dim small">Off: members can still open their preferences, but nothing pops up when they join.</span>
+        </span>
+      </label>
+
+      <div className="ob-q">
+        <label className="ob-toggle">
+          <input type="checkbox" checked={o.rolesEnabled} onChange={(e) => setO({ ...o, rolesEnabled: e.target.checked })} />
+          <span>
+            <b>1 · Pick roles</b>
+            <span className="dim small">Members choose up to {o.maxRoles} of up to 10 roles. Picks show in the member list and can unlock channels that allow those roles to post.</span>
+          </span>
+        </label>
+        {o.rolesEnabled && (
+          <div className="ob-q-body">
+            <input className="input" maxLength={120} value={o.rolesTitle} onChange={(e) => setO({ ...o, rolesTitle: e.target.value })} placeholder="Question, e.g. What are you into?" />
+            <div className="role-pick">
+              {candidates.map((r) => (
+                <button key={r.id} className={`role-chip ${o.roleOptions.includes(r.id) ? "on" : ""}`} style={{ ["--rc" as string]: r.color }} onClick={() => toggle(r.id)}>
+                  {r.icon && <span>{r.icon}</span>}@{r.name}
+                </button>
+              ))}
+              {!candidates.length && <span className="dim small">Create a role first, e.g. @AI-Expert.</span>}
+            </div>
+            {canCreate && (
+              <div className="row-inline">
+                <input className="input slim" maxLength={32} value={newRole} onChange={(e) => setNewRole(e.target.value)} placeholder="New option, e.g. AI-Expert" />
+                <button
+                  className="btn secondary slim"
+                  disabled={busy || !newRole.trim() || o.roleOptions.length >= 10}
+                  onClick={() =>
+                    void run(async () => {
+                      const id = await createRole(server.id, { name: newRole.trim().replace(/^@/, ""), color: ROLE_COLORS[o.roleOptions.length % ROLE_COLORS.length], rank: 2, perms: [], icon: null });
+                      setO((cur) => ({ ...cur, roleOptions: [...cur.roleOptions, id].slice(0, 10) }));
+                      setNewRole("");
+                    }, "Role created")
+                  }
+                >
+                  <PlusIcon width={14} height={14} /> Add
+                </button>
+              </div>
+            )}
+            <div className="row-inline">
+              <span className="dim small">Each member can pick up to</span>
+              <div className="seg">
+                {[1, 2, 3].map((n) => (
+                  <button key={n} className={o.maxRoles === n ? "on" : ""} onClick={() => setO({ ...o, maxRoles: n })}>
+                    {n}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <span className="info-dim">{o.roleOptions.length}/10 options</span>
+          </div>
+        )}
+      </div>
+
+      <div className="ob-q">
+        <label className="ob-toggle">
+          <input type="checkbox" checked={o.notificationsEnabled} onChange={(e) => setO({ ...o, notificationsEnabled: e.target.checked })} />
+          <span>
+            <b>2 · Notifications</b>
+            <span className="dim small">All messages, announcements only, or nothing, plus system notifications (on by default).</span>
+          </span>
+        </label>
+      </div>
+
+      <div className="ob-q">
+        <label className="ob-toggle">
+          <input type="checkbox" checked={o.customizationsEnabled} onChange={(e) => setO({ ...o, customizationsEnabled: e.target.checked })} />
+          <span>
+            <b>3 · Server customizations</b>
+            <span className="dim small">Let members turn on this server's Name Tag, custom emojis and color theme.</span>
+          </span>
+        </label>
+      </div>
+
+      <div className="actions left">
+        <button className="btn primary" disabled={busy || !dirty} onClick={() => void run(() => saveOnboarding(server.id, o), "Onboarding saved")}>
+          Save onboarding
+        </button>
+      </div>
+    </>
+  );
+}
+
+/* ---------------- Server color theme ---------------- */
+
+function ThemeTab({ server }: { server: Server }) {
+  const { busy, run } = useSaver();
+  const [t, setT] = useState<ServerTheme>(server.theme ?? { colors: ["#7c5cff", "#22d3ee", "#34d399"], angle: 135, mode: "dark" });
+  return (
+    <>
+      <p className="st-desc">Members who turn on this server's theme see these colors while they're in the server. It never replaces their own theme anywhere else.</p>
+      <div className="theme-preview" style={{ background: gradientCss(t.colors, t.angle) }}>
+        <span>{server.name}</span>
+      </div>
+      <GradientEditor colors={t.colors} angle={t.angle} max={4} onColors={(colors) => setT({ ...t, colors: colors.slice(0, 4) })} onAngle={(angle) => setT({ ...t, angle: Math.round(angle) % 361 })} />
+      <div className="st-h" style={{ marginTop: 12 }}>
+        Backdrop
+      </div>
+      <div className="seg">
+        {(["dark", "light", "pure"] as const).map((m) => (
+          <button key={m} className={t.mode === m ? "on" : ""} onClick={() => setT({ ...t, mode: m })}>
+            {m === "dark" ? "Dark" : m === "light" ? "Light" : "Pure gradient"}
+          </button>
+        ))}
+      </div>
+      <div className="actions left">
+        {server.theme && (
+          <button className="btn secondary" disabled={busy} onClick={() => void run(() => setServerTheme(server.id, null), "Theme removed")}>
+            Remove theme
+          </button>
+        )}
+        <button className="btn primary" disabled={busy} onClick={() => void run(() => setServerTheme(server.id, t), "Server theme saved")}>
+          Save theme
+        </button>
+      </div>
     </>
   );
 }

@@ -10,20 +10,22 @@ import {
   editMessage,
   markRead,
   newMessageId,
+  removeAttachments,
   saveInlineFile,
   sendMessage,
   setTyping,
   toggleReaction,
   watchMessages,
   watchRate,
+  watchReplies,
   watchTyping,
 } from "../lib/chat";
 import { customToken, expandShortcodes, searchEmoji } from "../lib/emoji";
 import { useUser, useUsers, visibleName } from "../lib/store";
-import type { Attachment, ConvRef, CustomEmoji, Message, RateState, TypingEntry, UserProfile } from "../lib/types";
+import type { Attachment, ChannelType, ConvRef, CustomEmoji, Message, RateState, TypingEntry, UserProfile } from "../lib/types";
 import { CustomEmojiImg, EmojiPicker, type EmojiGroup } from "./EmojiPicker";
-import { ClockIcon, PaperclipIcon, SendIcon, SmileIcon, XIcon } from "./Icons";
-import { MessageItem } from "./MessageItem";
+import { ClockIcon, ImageIcon, PaperclipIcon, PlusIcon, SendIcon, SmileIcon, XIcon } from "./Icons";
+import { MessageItem, NO_MOD, type ModRights } from "./MessageItem";
 import { Modal } from "./Modals";
 import { useToast } from "./Toasts";
 import { dateFormat, formatNumber } from "../lib/format";
@@ -57,12 +59,116 @@ interface Props {
   windowFocused: boolean;
   /** Messages per minute for server channels. */
   rateLimit?: number;
-  canModerate: boolean;
+  /** What I may do to someone else's message, given its author. */
+  modFor?: (authorId: string) => ModRights;
   readOnly?: string | null;
   emojiGroups: EmojiGroup[];
   customEmojis: CustomEmoji[];
   onOpenProfile: (uid: string, e: MouseEvent) => void;
   onReport: ((m: Message) => void) | null;
+  /** Channel type: text chat, announcement posts, or feedback cards. */
+  mode?: ChannelType;
+  /** DM while my friend request is pending: only my messages, sent as held. */
+  held?: boolean;
+  /** Most messages anyone can scroll back to in this channel. */
+  historyCap?: number;
+  /** Hide messages before this time (channels showing history since first open). */
+  since?: number | null;
+  /** People I blocked: their messages are collapsed. */
+  blocked?: Set<string>;
+  /** Thread mode: replies under this feedback post. */
+  threadOf?: Message;
+  openThreadId?: string | null;
+  onOpenThread?: (m: Message) => void;
+  /** Extra line above the composer (e.g. the pending friend request notice). */
+  notice?: ReactNode;
+  className?: string;
+}
+
+const POST_LABEL: Record<"announcement" | "feedback", { noun: string; cta: string }> = {
+  announcement: { noun: "announcement", cta: "New announcement" },
+  feedback: { noun: "feedback post", cta: "New feedback post" },
+};
+
+/** Title + text + link + media, for announcement and feedback channels. */
+function PostComposer({ open, onClose, kind, onSubmit }: { open: boolean; onClose: () => void; kind: "announcement" | "feedback"; onSubmit: (p: { title: string; text: string; url: string; files: File[] }) => Promise<boolean> }) {
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  const [url, setUrl] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const urlOk = !url.trim() || /^https?:\/\/\S+\.\S+/i.test(url.trim());
+  const previews = useMemo(() => files.map((f) => (f.type.startsWith("image/") ? URL.createObjectURL(f) : null)), [files]);
+  useEffect(() => () => previews.forEach((u) => u && URL.revokeObjectURL(u)), [previews]);
+  useEffect(() => {
+    if (!open) return;
+    setTitle("");
+    setText("");
+    setUrl("");
+    setFiles([]);
+  }, [open]);
+  const submit = async () => {
+    if (!title.trim() || !urlOk || busy) return;
+    setBusy(true);
+    const ok = await onSubmit({ title: title.trim(), text: text.trim(), url: url.trim(), files });
+    setBusy(false);
+    if (ok) onClose();
+  };
+  return (
+    <Modal open={open} onClose={onClose} className="modal wide">
+      <h3>{POST_LABEL[kind].cta}</h3>
+      <p className="sub">{kind === "announcement" ? "Announcements show as large posts. Members who follow this server's announcements get a notification." : "Share an idea, bug or request. Everyone can discuss it in its thread."}</p>
+      <label className="field">
+        <span>Title</span>
+        <input className="input" autoFocus maxLength={120} value={title} onChange={(e) => setTitle(e.target.value)} placeholder={kind === "announcement" ? "What's new?" : "Short summary"} />
+      </label>
+      <label className="field">
+        <span>Text · Markdown works: # headings, **bold**, lists, `code`</span>
+        <textarea className="input" rows={6} maxLength={MAX_MESSAGE_LENGTH} value={text} onChange={(e) => setText(e.target.value)} />
+      </label>
+      <label className="field">
+        <span>Link (optional)</span>
+        <input className={`input ${urlOk ? "" : "invalid"}`} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" />
+      </label>
+      <div className="post-files">
+        {files.map((f, i) => (
+          <div key={`${f.name}-${i}`} className="pending-file">
+            {previews[i] ? <img src={previews[i]!} alt="" /> : <ImageIcon width={16} height={16} />}
+            <span className="nm">{f.name}</span>
+            <button className="icon-btn" aria-label={`Remove ${f.name}`} onClick={() => setFiles((x) => x.filter((_, j) => j !== i))}>
+              <XIcon />
+            </button>
+          </div>
+        ))}
+        {files.length < 4 && (
+          <button className="ghost-btn" onClick={() => fileRef.current?.click()}>
+            <ImageIcon width={15} height={15} /> Add image or video
+          </button>
+        )}
+        <input
+          ref={fileRef}
+          type="file"
+          hidden
+          multiple
+          accept="image/*,video/*"
+          onChange={(e) => {
+            const list = Array.from(e.target.files ?? []);
+            setFiles((f) => [...f, ...list].slice(0, 4));
+            e.target.value = "";
+          }}
+        />
+      </div>
+      <div className="actions">
+        <button className="btn secondary" onClick={onClose}>
+          Cancel
+        </button>
+        <button className="btn primary" disabled={!title.trim() || !urlOk || busy} onClick={() => void submit()}>
+          {busy ? "Posting…" : "Post"}
+        </button>
+      </div>
+    </Modal>
+  );
 }
 
 function TypingLine({ entries, me }: { entries: TypingEntry[]; me: string }) {
@@ -101,8 +207,15 @@ function ReplyContext({ m, onCancel }: { m: Message; onCancel: () => void }) {
   );
 }
 
-export function ChatView({ conv, me, title, header, welcome, windowFocused, rateLimit, canModerate, readOnly, emojiGroups, customEmojis, onOpenProfile, onReport }: Props) {
+export function ChatView(props: Props) {
+  const { conv, me, title, header, welcome, windowFocused, rateLimit, readOnly, emojiGroups, customEmojis, onOpenProfile, onReport } = props;
+  const mode: ChannelType = props.mode ?? "text";
+  const thread = props.threadOf;
+  const threadId = thread?.id;
+  const modFor = props.modFor ?? (() => NO_MOD);
+  const cap = props.historyCap ?? Infinity;
   const toast = useToast();
+  const [postOpen, setPostOpen] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [max, setMax] = useState(PAGE);
@@ -131,7 +244,7 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
   const prevScrollHeight = useRef<number | null>(null);
   const lastTypingPing = useRef(0);
   const dragDepth = useRef(0);
-  const draftKey = `chatify.draft.${conv.kind === "channel" ? `${conv.serverId}.${conv.id}` : conv.id}`;
+  const draftKey = `chatify.draft.${conv.kind === "channel" ? `${conv.serverId}.${conv.id}` : conv.id}${threadId ? `.t.${threadId}` : ""}`;
 
   /* ----- Reset per conversation ----- */
   useEffect(() => {
@@ -152,21 +265,19 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
   }, [text, draftKey]);
 
   /* ----- Live messages, typing & rate ----- */
-  useEffect(
-    () =>
-      watchMessages(
-        conv,
-        max,
-        (msgs, more) => {
-          setMessages(msgs);
-          setHasMore(more);
-          setLoaded(true);
-        },
-        () => toast("Couldn't load messages. Check your connection.", "error"),
-      ),
-    [conv, max, toast],
-  );
-  useEffect(() => watchTyping(conv, setTypingList), [conv]);
+  const heldMe = props.held ? me.uid : undefined;
+  const limitTo = Math.min(max, cap);
+  useEffect(() => {
+    const onData = (msgs: Message[], more: boolean) => {
+      // Once the request is accepted, messages sent while it was pending count as delivered.
+      setMessages(heldMe ? msgs : msgs.map((m) => (m.held ? { ...m, held: false } : m)));
+      setHasMore(more);
+      setLoaded(true);
+    };
+    if (threadId) return watchReplies(conv, threadId, limitTo, onData);
+    return watchMessages(conv, limitTo, onData, () => toast("Couldn't load messages. Check your connection.", "error"), { onlyAuthor: heldMe });
+  }, [conv, limitTo, toast, threadId, heldMe]);
+  useEffect(() => (threadId || props.held ? setTypingList([]) : watchTyping(conv, setTypingList)), [conv, threadId, props.held]);
   useEffect(() => (conv.kind === "channel" ? watchRate(conv.serverId, me.uid, setRate) : setRate(null)), [conv, me.uid]);
   useEffect(() => {
     const t = setInterval(() => setTick((x) => x + 1), cooldown ? 250 : 3000);
@@ -177,13 +288,20 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
   });
   useEffect(() => () => void clearTyping(conv, me.uid), [conv, me.uid]);
 
+  /* ----- History limits ----- */
+  const since = props.since ?? null;
+  const shown = useMemo(() => (since ? messages.filter((m) => !m.createdAt || m.createdAt.toMillis() >= since) : messages), [messages, since]);
+  const cutBySince = shown.length < messages.length;
+  const canLoadMore = hasMore && !cutBySince && limitTo < cap;
+  const capped = hasMore && !cutBySince && limitTo >= cap;
+
   /* ----- Mark as read ----- */
   const lastId = messages[messages.length - 1]?.id;
   useEffect(() => {
-    if (!windowFocused || !loaded) return;
+    if (!windowFocused || !loaded || threadId) return;
     const t = setTimeout(() => void markRead(me.uid, conv).catch(() => {}), 400);
     return () => clearTimeout(t);
-  }, [lastId, windowFocused, loaded, conv, me.uid]);
+  }, [lastId, windowFocused, loaded, conv, me.uid, threadId]);
 
   /* ----- Scrolling ----- */
   useLayoutEffect(() => {
@@ -200,20 +318,20 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
   const loadOlder = useCallback(() => {
     const el = scrollRef.current;
     if (el) prevScrollHeight.current = el.scrollHeight;
-    setMax((m) => m + PAGE);
-  }, []);
+    setMax((m) => Math.min(cap, m + PAGE));
+  }, [cap]);
 
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-    if (el.scrollTop < 40 && hasMore && prevScrollHeight.current === null) loadOlder();
+    if (el.scrollTop < 40 && canLoadMore && prevScrollHeight.current === null) loadOlder();
   };
 
   /* ----- Message actions ----- */
   const onReact = useCallback(
-    (m: Message, emoji: string) => void toggleReaction(conv, m, me.uid, emoji).catch(() => toast("Couldn't add that reaction.", "error")),
-    [conv, me.uid, toast],
+    (m: Message, emoji: string) => void toggleReaction(conv, m, me.uid, emoji, threadId).catch(() => toast("Couldn't add that reaction.", "error")),
+    [conv, me.uid, toast, threadId],
   );
   const onReply = useCallback((m: Message) => {
     setReplyTo(m);
@@ -234,11 +352,15 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
         return;
       }
       if (trimmed === m.text.trim()) return;
-      void editMessage(conv, m.id, trimmed).catch(() => toast("Couldn't save your edit.", "error"));
+      void editMessage(conv, m.id, trimmed, { threadOf: threadId }).catch(() => toast("Couldn't save your edit.", "error"));
     },
-    [conv, toast, customEmojis],
+    [conv, toast, customEmojis, threadId],
   );
-  const doDelete = useCallback((m: Message) => void deleteMessage(conv, m).catch(() => toast("Couldn't delete that message.", "error")), [conv, toast]);
+  const doDelete = useCallback((m: Message) => void deleteMessage(conv, m, threadId).catch(() => toast("Couldn't delete that message.", "error")), [conv, toast, threadId]);
+  const onRemoveImages = useCallback(
+    (m: Message) => void removeAttachments(conv, m).then(() => toast("Images removed")).catch(() => toast("Couldn't remove those images.", "error")),
+    [conv, toast],
+  );
   const onDelete = useCallback((m: Message, skip: boolean) => (skip ? doDelete(m) : setConfirmDelete(m)), [doDelete]);
   const onJumpTo = useCallback(
     (id: string) => {
@@ -255,6 +377,7 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
 
   /* ----- Composer ----- */
   function pingTyping(value: string) {
+    if (threadId || props.held) return;
     if (!value.trim()) {
       lastTypingPing.current = 0;
       void clearTyping(conv, me.uid);
@@ -311,6 +434,34 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
   const cooling = !!cooldown && Date.now() < cooldown.until;
   const left = rateLimit && rate?.windowStart && Date.now() - rate.windowStart.toMillis() < RATE_WINDOW_MS ? Math.max(0, rateLimit - rate.count) : null;
 
+  /** Posts for announcement and feedback channels. */
+  async function sendPost(p: { title: string; text: string; url: string; files: File[] }) {
+    if (cooling) {
+      toast(cooldown?.reason ?? "Slow down a little.", "error");
+      return false;
+    }
+    try {
+      const id = newMessageId(conv);
+      const uploads: { attachment: Attachment; inlineData?: string }[] = [];
+      for (const f of p.files) uploads.push(await prepareUpload(conv, me.uid, f));
+      await Promise.all(uploads.filter((u) => u.inlineData).map((u) => saveInlineFile(conv, id, me.uid, u.attachment, u.inlineData!)));
+      await sendMessage(conv, me.uid, expandShortcodes(p.text, customEmojis), {
+        id,
+        attachments: uploads.map((u) => u.attachment),
+        kind: mode === "announcement" ? "post" : "feedback",
+        title: p.title,
+        url: p.url,
+        rate: conv.kind === "channel" ? { state: rate, limit: rateLimit ?? 96 } : undefined,
+      });
+      stickToBottom.current = true;
+      return true;
+    } catch (err) {
+      if (err instanceof RateLimitError) setCooldown({ until: err.retryAt, from: Date.now(), reason: err.message });
+      else toast(err instanceof Error && !err.message.startsWith("Firebase") ? err.message : "Your post couldn't be published. Try again.", "error");
+      return false;
+    }
+  }
+
   async function send() {
     const body = expandShortcodes(text.trim(), customEmojis);
     if ((!body && files.length === 0) || sending || cooling) return;
@@ -320,7 +471,7 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
     }
     setSending(true);
     const reply = replyTo ? { id: replyTo.id, authorId: replyTo.authorId, text: replyTo.text.slice(0, 140) } : null;
-    const pendingFiles = files;
+    const pendingFiles = threadId ? [] : files;
     const prevText = text;
     try {
       const id = newMessageId(conv);
@@ -338,10 +489,14 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
         replyTo: reply,
         attachments: uploads.map((u) => u.attachment),
         rate: conv.kind === "channel" ? { state: rate, limit: rateLimit ?? 96 } : undefined,
+        held: props.held,
+        threadOf: threadId,
       });
     } catch (err) {
       if (err instanceof RateLimitError) {
         setCooldown({ until: err.retryAt, from: Date.now(), reason: err.message });
+      } else if ((err as { code?: string }).code === "permission-denied") {
+        toast(conv.kind === "dm" ? "You can't message this person right now." : "You don't have permission to post here.", "error");
       } else {
         toast(err instanceof Error && !err.message.startsWith("Firebase") ? err.message : "Your message couldn't be sent. Try again.", "error");
       }
@@ -393,9 +548,10 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
     }
   }
 
+  const postsMode = (mode === "announcement" || mode === "feedback") && !threadId;
   const dragHandlers = {
     onDragEnter: (e: DragEvent) => {
-      if (!e.dataTransfer.types.includes("Files") || readOnly) return;
+      if (!e.dataTransfer.types.includes("Files") || readOnly || threadId || postsMode) return;
       dragDepth.current++;
       setDragging(true);
     },
@@ -424,17 +580,48 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
 
   /* ----- Render ----- */
   let prev: Message | undefined;
+  const variant = threadId ? "msg" : mode === "announcement" ? "post" : mode === "feedback" ? "feedback" : "msg";
   return (
-    <section className="chat glass specular" {...dragHandlers}>
-      <header className="chat-header liquid">{header}</header>
+    <section className={`chat ${props.className ?? ""} mode-${threadId ? "thread" : mode}`} {...dragHandlers}>
+      <header className="chat-header">{header}</header>
 
-      <div className="messages" ref={scrollRef} onScroll={onScroll}>
-        {hasMore ? (
+      <div className={`messages ${variant !== "msg" ? `list-${variant}` : ""}`} ref={scrollRef} onScroll={onScroll}>
+        {thread && (
+          <MessageItem
+            conv={conv}
+            message={thread}
+            me={me.uid}
+            first
+            highlighted={false}
+            editing={false}
+            mod={NO_MOD}
+            variant="post"
+            emojiGroups={emojiGroups}
+            onReact={(m, e) => void toggleReaction(conv, m, me.uid, e).catch(() => {})}
+            onReply={() => inputRef.current?.focus()}
+            onStartEdit={() => {}}
+            onSaveEdit={() => {}}
+            onCancelEdit={() => {}}
+            onDelete={() => {}}
+            onJumpTo={() => {}}
+            onZoom={setZoom}
+            onCopy={onCopy}
+            onOpenProfile={onOpenProfile}
+            onReport={null}
+          />
+        )}
+        {canLoadMore ? (
           <div className="load-more">
             <button className="ghost-btn" onClick={loadOlder}>
               Load older messages
             </button>
           </div>
+        ) : capped ? (
+          <div className="history-note">Older {mode === "announcement" ? "announcements" : mode === "feedback" ? "posts" : "messages"} are past this channel's history limit.</div>
+        ) : cutBySince ? (
+          <div className="history-note">This channel only shows messages from the first time you opened it.</div>
+        ) : thread ? (
+          loaded && !shown.length && <div className="history-note">No replies yet. Start the discussion below.</div>
         ) : (
           loaded && (
             <motion.div className="welcome" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}>
@@ -446,11 +633,11 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
         )}
 
         <AnimatePresence initial={false}>
-          {messages.map((m) => {
+          {shown.map((m) => {
             const d = m.createdAt?.toDate() ?? new Date();
             const prevDate = prev?.createdAt?.toDate();
             const newDay = !prevDate || prevDate.toDateString() !== d.toDateString();
-            const first = newDay || !prev || prev.authorId !== m.authorId || !!m.replyTo || d.getTime() - (prevDate?.getTime() ?? 0) > GROUP_WINDOW_MS;
+            const first = newDay || !prev || prev.authorId !== m.authorId || !!m.replyTo || !!prev.held !== !!m.held || d.getTime() - (prevDate?.getTime() ?? 0) > GROUP_WINDOW_MS;
             prev = m;
             return (
               <Fragment key={m.id}>
@@ -462,7 +649,11 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
                   first={first}
                   highlighted={highlight === m.id}
                   editing={editingId === m.id}
-                  canModerate={canModerate}
+                  mod={m.authorId === me.uid ? NO_MOD : modFor(m.authorId)}
+                  variant={variant}
+                  selected={props.openThreadId === m.id}
+                  inThread={!!threadId}
+                  blockedAuthor={props.blocked?.has(m.authorId)}
                   emojiGroups={emojiGroups}
                   onReact={onReact}
                   onReply={onReply}
@@ -470,6 +661,8 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
                   onSaveEdit={onSaveEdit}
                   onCancelEdit={onCancelEdit}
                   onDelete={onDelete}
+                  onRemoveImages={threadId ? undefined : onRemoveImages}
+                  onOpenThread={props.onOpenThread}
                   onJumpTo={onJumpTo}
                   onZoom={setZoom}
                   onCopy={onCopy}
@@ -485,10 +678,19 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
       <TypingLine entries={typing} me={me.uid} />
 
       <div className="composer-wrap">
+        {props.notice}
         {readOnly ? (
-          <div className="composer read-only glass">{readOnly}</div>
+          <div className="composer read-only">{readOnly}</div>
+        ) : postsMode ? (
+          <div className="post-bar">
+            <button className="composer lg post-cta" onClick={() => setPostOpen(true)} disabled={cooling}>
+              <PlusIcon width={18} height={18} />
+              <span>{POST_LABEL[mode as "announcement" | "feedback"].cta}</span>
+              <span className="dim small">Title, text, image or video, and a link</span>
+            </button>
+          </div>
         ) : (
-          <motion.div className="composer glass specular liquid" layout transition={{ type: "spring", stiffness: 500, damping: 40 }}>
+          <motion.div className={`composer lg ${props.held ? "held" : ""}`} layout transition={{ type: "spring", stiffness: 500, damping: 40 }}>
             <AnimatePresence initial={false}>
               {replyTo && <ReplyContext m={replyTo} onCancel={() => setReplyTo(null)} />}
               {cooling && cooldown && (
@@ -528,9 +730,11 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
               </div>
             )}
             <div className="row">
-              <button className="tool" title="Attach files" onClick={() => fileRef.current?.click()}>
-                <PaperclipIcon />
-              </button>
+              {!threadId && (
+                <button className="tool" title="Attach files" onClick={() => fileRef.current?.click()}>
+                  <PaperclipIcon />
+                </button>
+              )}
               <input
                 ref={fileRef}
                 type="file"
@@ -545,7 +749,7 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
                 ref={inputRef}
                 rows={1}
                 value={text}
-                placeholder={`Message ${title}`}
+                placeholder={threadId ? "Reply to this post" : props.held ? `Message ${title} · delivered once they accept` : `Message ${title}`}
                 onChange={(e) => {
                   setText(e.target.value);
                   setCaret(e.target.selectionStart ?? e.target.value.length);
@@ -588,6 +792,8 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
         )}
       </div>
 
+      {postsMode && <PostComposer open={postOpen} onClose={() => setPostOpen(false)} kind={mode as "announcement" | "feedback"} onSubmit={sendPost} />}
+
       <AnimatePresence>
         {dragging && (
           <motion.div className="drop-overlay" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
@@ -610,9 +816,7 @@ export function ChatView({ conv, me, title, header, welcome, windowFocused, rate
           This removes it for everyone and can't be undone.{confirmDelete?.authorId === me.uid ? " Tip: hold Shift while clicking delete to skip this." : " You're deleting it as a moderator."}
         </p>
         {confirmDelete?.text && (
-          <div className="bubble" style={{ maxHeight: 140, overflow: "hidden", opacity: 0.85 }}>
-            {confirmDelete.text}
-          </div>
+          <div className="quote-box">{confirmDelete.text}</div>
         )}
         <div className="actions">
           <button className="btn secondary" onClick={() => setConfirmDelete(null)}>

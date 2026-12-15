@@ -9,6 +9,7 @@ const api = {
     toggleMaximize: () => ipcRenderer.send("window:toggle-maximize"),
     close: () => ipcRenderer.send("window:close"),
     flash: () => ipcRenderer.send("window:flash"),
+    show: () => ipcRenderer.send("window:show"),
     isMaximized: (): Promise<boolean> => ipcRenderer.invoke("window:is-maximized"),
     onMaximizedChange: (cb: (maximized: boolean) => void) => {
       const listener = (_: unknown, v: boolean) => cb(v);
@@ -28,6 +29,14 @@ const api = {
   linkPreview: (url: string): Promise<LinkPreview | null> => ipcRenderer.invoke("link:preview", url),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke("shell:open-external", url),
   appVersion: (): Promise<string> => ipcRenderer.invoke("app:version"),
+  power: {
+    idleSeconds: (): Promise<number> => ipcRenderer.invoke("power:idle-seconds"),
+    onChange: (cb: (state: "suspend" | "resume" | "lock" | "unlock") => void) => {
+      const listener = (_: unknown, v: "suspend" | "resume" | "lock" | "unlock") => cb(v);
+      ipcRenderer.on("power", listener);
+      return () => ipcRenderer.removeListener("power", listener);
+    },
+  },
   deepLink: {
     takePending: (): Promise<string | null> => ipcRenderer.invoke("deeplink:take"),
     onLink: (cb: (url: string) => void) => {

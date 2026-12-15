@@ -14,6 +14,7 @@ import {
   startAt,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
 } from "firebase/firestore";
 import { db } from "./firebase";
@@ -225,8 +226,7 @@ export async function getUserByUsername(name: string): Promise<UserProfile | nul
 
 /* ---------------- Blocking & privacy ---------------- */
 
-export const blockUser = (me: string, other: string) => setDoc(doc(db, "users", me, "blocked", other), { at: serverTimestamp() });
-export const unblockUser = (me: string, other: string) => deleteDoc(doc(db, "users", me, "blocked", other));
+export { blockUser, unblockUser } from "./friends";
 
 /* ---------------- 14-day account deletion ---------------- */
 
@@ -268,7 +268,9 @@ export async function purgeAccount(user: User) {
     }
     await deleteDoc(m.ref).catch(() => {});
   }
-  for (const sub of ["reads", "blocked"]) {
+  const friendships = await getDocs(query(collection(db, "friendships"), where("members", "array-contains", uid))).catch(() => null);
+  for (const f of friendships?.docs ?? []) await deleteDoc(f.ref).catch(() => {});
+  for (const sub of ["reads", "blocked", "opened", "serverPrefs"]) {
     const snap = await getDocs(collection(db, "users", uid, sub)).catch(() => null);
     for (const d of snap?.docs ?? []) await deleteDoc(d.ref).catch(() => {});
   }
